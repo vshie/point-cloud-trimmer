@@ -10,8 +10,8 @@ extraction (GeoTIFF / Esri ASCII Grid) and **Google Earth** viewing (KMZ).
 
 ![Point Cloud Trimmer in use: a 24.5M-point CSV with auto-filters applied, a 139.5° heading line drawn across the seabed, and the corresponding cross-section in the right pane.](docs/screenshot.png)
 
-The app is designed for the ~11M-point files the Omniscan3D produces
-today and is validated up to ~50M points. Memory is bounded and does
+The app is designed for the ~11M-point++ files the Omniscan3D produces
+today and is validated up to ~140M points. Memory is bounded and does
 not scale with the CSV's full row width because the source table is
 never held in RAM — only five compact math/filter arrays are.
 
