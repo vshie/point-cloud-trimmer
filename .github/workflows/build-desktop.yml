@@ -1,0 +1,52 @@
+name: Build desktop apps
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-macos.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-macos.txt
+
+      - name: Build Omniscan3D Trimmer.app
+        run: python -m scripts.build_macos
+
+      - name: Zip app bundle
+        run: |
+          arch="$(uname -m)"
+          ditto -c -k --keepParent \
+            "dist/Omniscan3D Trimmer.app" \
+            "dist/Omniscan3D-Trimmer-macOS-${arch}.zip"
+          ls -lh dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Omniscan3D-Trimmer-macOS
+          path: dist/Omniscan3D-Trimmer-macOS-*.zip
+          if-no-files-found: error
+
+  # windows:
+  #   name: Windows
+  #   runs-on: windows-latest
+  #
+  # linux:
+  #   name: Linux
+  #   runs-on: ubuntu-latest

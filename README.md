@@ -68,6 +68,10 @@ blocked by Gatekeeper until you right-click → Open, or
 `xattr -cr dist/Omniscan3D\ Trimmer.app`. Close the launcher window to
 stop the server.
 
+Every push also builds this `.app` on GitHub Actions (`macos-14`,
+Apple Silicon). Download `Omniscan3D-Trimmer-macOS` from the workflow
+run's artifacts.
+
 ## Workflow
 
 1. **Launch.** The CSV is loaded with PyArrow, reading only the five
@@ -366,4 +370,6 @@ point-cloud-trimmer/
     macos.py      # desktop launcher entry point
     build_macos.py  # freeze dist/Omniscan3D Trimmer.app
     contours.py   # CLI entry point (headless contour generation)
+  .github/workflows/
+    build-desktop.yml  # freeze the Mac .app on push (Windows/Linux next)
 ```
