@@ -72,6 +72,19 @@ class Dataset:
     # power-weighted grid median).
     filter_state: dict
     filter_lock: threading.Lock
+    # Live state + result for the contour builder / writer.
+    contour_state: dict
+    contour_lock: threading.Lock
+    # Populated by `start_contour_build`; consumed by `start_contour_write`.
+    contour_result: Optional[object]
+    # Cached UTM easting/northing offsets (float32 offset from a rounded origin)
+    # streamed from the source CSV on first contour build. Sub-mm precision
+    # over a ~1 km survey, ~230 MB for both at 28M points.
+    utm_east: Optional[np.ndarray]
+    utm_north: Optional[np.ndarray]
+    utm_east_origin: float
+    utm_north_origin: float
+    epsg: Optional[int]
     n: int
 
     def __init__(self, csv_path: Path) -> None:
@@ -100,10 +113,17 @@ class Dataset:
         self.export_state = self._idle_export_state()
         self.filter_lock = threading.Lock()
         self.filter_state = self._idle_filter_state()
-        # Coordinate projection (for the DEM/contour export). Read lazily from
+        # Coordinate projection (for the DEM/contour export). Read from
         # the first data row so load stays cheap; mapped to an EPSG code.
         self.coordinate_projection = self._read_first_projection()
         self.epsg = dem_module.parse_utm_epsg(self.coordinate_projection)
+        self.contour_lock = threading.Lock()
+        self.contour_state = self._idle_contour_state()
+        self.contour_result = None
+        self.utm_east = None
+        self.utm_north = None
+        self.utm_east_origin = 0.0
+        self.utm_north_origin = 0.0
         self.load_seconds = time.perf_counter() - t0
 
     def _read_first_projection(self) -> Optional[str]:
@@ -150,11 +170,28 @@ class Dataset:
             "error": None,
         }
 
+    @staticmethod
+    def _idle_contour_state() -> dict:
+        return {
+            "phase": "idle",       # idle | running | done | error
+            "job": "",             # build | write
+            "stage": "",
+            "progress": 0.0,
+            "elapsed": 0.0,
+            "result_version": 0,   # incremented each time contour_result is set
+            "outputs": [],         # list of {"path": str, "format": str} on write done
+            "summary": "",
+            "error": None,
+        }
+
     def is_exporting(self) -> bool:
         return self.export_state.get("phase") == "running"
 
     def is_filtering(self) -> bool:
         return self.filter_state.get("phase") == "running"
+
+    def is_contouring(self) -> bool:
+        return self.contour_state.get("phase") == "running"
 
     def push_history(self) -> None:
         """Snapshot the current mask onto the undo stack (packed, ~1 bit/point)."""
@@ -246,10 +283,19 @@ class Dataset:
         """Inner streaming loop. Updates `self.export_state` as it goes.
 
         Peak RAM is one record batch (a few hundred MB at most), independent
-        of the total file size.
+        of the total file size. Writes to a sibling temp file and renames
+        into place only on success, so a failed export never leaves a
+        half-written `_trimmed.csv`.
         """
         t0 = time.perf_counter()
+        out_path = Path(out_path)
+        tmp_path = out_path.with_name(out_path.name + ".partial")
         try:
+            # Snapshot the mask so a concurrent UI edit can't change its
+            # length under us mid-stream.
+            keep_mask = np.array(self.keep_mask, copy=True)
+            n_expected = int(keep_mask.size)
+
             # block_size is in bytes; ~256 B per CSV row is a conservative upper
             # bound for this schema so chunk_rows ends up close to the target.
             reader = pacsv.open_csv(
@@ -260,10 +306,25 @@ class Dataset:
             cursor = 0
             kept = 0
             first_batch = True
-            with open(out_path, "w", newline="") as f:
+            with open(tmp_path, "w", newline="") as f:
                 for batch in reader:
                     n = batch.num_rows
-                    sub = self.keep_mask[cursor : cursor + n]
+                    if cursor + n > n_expected:
+                        raise RuntimeError(
+                            f"Row count mismatch during export: source CSV has "
+                            f"more rows than were loaded ({n_expected:,}). "
+                            f"The file was probably overwritten since the app "
+                            f"started — quit and relaunch against the current CSV."
+                        )
+                    sub = keep_mask[cursor : cursor + n]
+                    # Defensive: numpy slicing should always yield exactly n
+                    # here after the bounds check above; if it doesn't, surface
+                    # the real cause instead of PyArrow's opaque filter error.
+                    if sub.size != n:
+                        raise RuntimeError(
+                            f"Export mask/batch length mismatch at row "
+                            f"{cursor:,}: batch={n}, mask_slice={sub.size}."
+                        )
                     cursor += n
                     if sub.any():
                         filtered = batch.filter(pa.array(sub))
@@ -274,30 +335,37 @@ class Dataset:
 
                     self.export_state.update(
                         {
-                            "progress": cursor / max(self.n, 1),
+                            "progress": min(1.0, cursor / max(n_expected, 1)),
                             "rows_processed": cursor,
                             "rows_written": kept,
                             "elapsed": time.perf_counter() - t0,
                         }
                     )
 
-            if cursor != self.n:
+            if cursor != n_expected:
                 raise RuntimeError(
-                    f"Row count mismatch during export: streamed {cursor} rows "
-                    f"but dataset has {self.n}. The source CSV may have changed "
-                    "since load."
+                    f"Row count mismatch during export: streamed {cursor:,} rows "
+                    f"but dataset has {n_expected:,}. The source CSV may have "
+                    f"changed since load — quit and relaunch against the "
+                    f"current file."
                 )
 
+            tmp_path.replace(out_path)
             self.export_state.update(
                 {
                     "phase": "done",
                     "progress": 1.0,
-                    "rows_processed": self.n,
+                    "rows_processed": n_expected,
                     "rows_written": kept,
                     "elapsed": time.perf_counter() - t0,
                 }
             )
         except Exception as e:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
             self.export_state.update(
                 {
                     "phase": "error",
@@ -647,6 +715,255 @@ class Dataset:
             )
         except Exception as e:
             self.filter_state.update(
+                {
+                    "phase": "error",
+                    "stage": "error",
+                    "error": str(e),
+                    "elapsed": time.perf_counter() - t0,
+                }
+            )
+
+
+    # --- Contour build / write ------------------------------------------
+
+    def start_contour_build(self, params: dict) -> bool:
+        """Kick off a contour-build worker on a daemon thread.
+
+        `params` is a dict of BuildParams field names (see contours.BuildParams).
+        Returns False if a contour job is already in flight.
+        """
+        with self.contour_lock:
+            if self.is_contouring():
+                return False
+            prev_version = int(self.contour_state.get("result_version", 0))
+            self.contour_state = {
+                "phase": "running",
+                "job": "build",
+                "stage": "starting",
+                "progress": 0.0,
+                "elapsed": 0.0,
+                "result_version": prev_version,
+                "outputs": [],
+                "summary": "",
+                "error": None,
+            }
+        t = threading.Thread(
+            target=self._run_contour_build,
+            args=(dict(params),),
+            daemon=True,
+            name="omniscan-contour-build",
+        )
+        t.start()
+        return True
+
+    def _ensure_utm(self, progress_cb) -> None:
+        """Stream + cache UTM easting/northing offsets and parse the CRS."""
+        from . import contours as C
+
+        if self.utm_east is None or self.utm_north is None:
+            east, north, e_o, n_o = C.load_utm_columns(
+                self.csv_path, self.n, progress=progress_cb
+            )
+            self.utm_east = east
+            self.utm_north = north
+            self.utm_east_origin = float(e_o)
+            self.utm_north_origin = float(n_o)
+        if self.epsg is None:
+            proj = C.read_projection_string(self.csv_path)
+            self.epsg = int(C.parse_epsg(proj))
+
+    def _run_contour_build(self, params: dict) -> None:
+        from . import contours as C
+
+        t0 = time.perf_counter()
+        try:
+            def progress(stage: str, frac: float) -> None:
+                self.contour_state.update(
+                    {
+                        "stage": stage,
+                        "progress": float(max(0.0, min(1.0, frac))),
+                        "elapsed": time.perf_counter() - t0,
+                    }
+                )
+
+            def sub(lo: float, hi: float, prefix: str):
+                def cb(stage: str, frac: float) -> None:
+                    f = float(max(0.0, min(1.0, frac)))
+                    progress(f"{prefix}: {stage}", lo + (hi - lo) * f)
+                return cb
+
+            # If UTM columns haven't been streamed yet, budget 25% of the bar
+            # for them; otherwise start straight into gridding at 0.
+            need_utm = self.utm_east is None or self.utm_north is None
+            utm_hi = 0.25 if need_utm else 0.0
+            self._ensure_utm(sub(0.0, utm_hi, "load UTM"))
+
+            build_params = C.BuildParams(**{
+                k: v for k, v in params.items()
+                if k in C.BuildParams.__dataclass_fields__
+            })
+            result = C.build(
+                csv_path=self.csv_path,
+                east=self.utm_east,
+                north=self.utm_north,
+                depth=self.depth,
+                keep_mask=self.keep_mask,
+                east_origin=self.utm_east_origin,
+                north_origin=self.utm_north_origin,
+                epsg=self.epsg or 32604,
+                params=build_params,
+                progress=sub(utm_hi, 1.0, "build"),
+            )
+            self.contour_result = result
+            summary = (
+                f"DEM {result.dem.ny}x{result.dem.nx} cells, "
+                f"{result.n_major} major + {result.n_minor} minor contours, "
+                f"area {int(result.dem.mask.sum()) * (result.dem.cell ** 2):,.0f} m^2"
+            )
+            with self.contour_lock:
+                new_version = int(self.contour_state.get("result_version", 0)) + 1
+                self.contour_state.update(
+                    {
+                        "phase": "done",
+                        "stage": "done",
+                        "progress": 1.0,
+                        "elapsed": time.perf_counter() - t0,
+                        "result_version": new_version,
+                        "summary": summary,
+                    }
+                )
+        except Exception as e:
+            self.contour_state.update(
+                {
+                    "phase": "error",
+                    "stage": "error",
+                    "error": str(e),
+                    "elapsed": time.perf_counter() - t0,
+                }
+            )
+
+    def start_contour_write(self, out_dir: Path, params: dict) -> bool:
+        """Kick off a contour-write worker on a daemon thread.
+
+        `params` keys:
+            format: "gpkg" | "geotiff" | "both"
+            include_dem: bool
+            base_name: str
+            label_positive_depth: bool
+            geotiff_*: GeoTiffStyle fields
+        """
+        if self.contour_result is None:
+            return False
+        with self.contour_lock:
+            if self.is_contouring():
+                return False
+            prev_version = int(self.contour_state.get("result_version", 0))
+            self.contour_state = {
+                "phase": "running",
+                "job": "write",
+                "stage": "starting",
+                "progress": 0.0,
+                "elapsed": 0.0,
+                "result_version": prev_version,
+                "outputs": [],
+                "summary": "",
+                "error": None,
+            }
+        t = threading.Thread(
+            target=self._run_contour_write,
+            args=(Path(out_dir), dict(params)),
+            daemon=True,
+            name="omniscan-contour-write",
+        )
+        t.start()
+        return True
+
+    def _run_contour_write(self, out_dir: Path, params: dict) -> None:
+        from . import contours as C
+
+        t0 = time.perf_counter()
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            result = self.contour_result
+            if result is None:
+                raise RuntimeError("no contour result to write")
+
+            fmt = str(params.get("format", "gpkg")).lower()
+            base_name = str(params.get("base_name") or self.csv_path.stem)
+            label_pos = bool(params.get("label_positive_depth", True))
+            include_dem = bool(params.get("include_dem", False))
+
+            steps: list[str] = []
+            if fmt in ("gpkg", "both"):
+                steps.append("gpkg")
+            if fmt in ("geotiff", "tif", "both"):
+                steps.append("geotiff")
+            if include_dem:
+                steps.append("asc")
+            n_steps = max(1, len(steps))
+            outputs: list[dict] = []
+
+            def sub(step_idx: int, prefix: str):
+                lo = step_idx / n_steps
+                hi = (step_idx + 1) / n_steps
+                def cb(stage: str, frac: float) -> None:
+                    f = float(max(0.0, min(1.0, frac)))
+                    self.contour_state.update(
+                        {
+                            "stage": f"{prefix}: {stage}",
+                            "progress": lo + (hi - lo) * f,
+                            "elapsed": time.perf_counter() - t0,
+                        }
+                    )
+                return cb
+
+            for step_idx, step in enumerate(steps):
+                if step == "gpkg":
+                    p = out_dir / f"{base_name}_contours.gpkg"
+                    C.write_geopackage(
+                        result, p,
+                        label_positive_depth=label_pos,
+                        progress=sub(step_idx, "gpkg"),
+                    )
+                    outputs.append({"path": str(p), "format": "gpkg"})
+                elif step == "geotiff":
+                    style = C.GeoTiffStyle(
+                        resolution_m_per_px=float(params.get("geotiff_resolution", 0.10)),
+                        minor_width_px=float(params.get("geotiff_minor_width", 1.0)),
+                        major_width_px=float(params.get("geotiff_major_width", 2.5)),
+                        label_size_px=int(params.get("geotiff_label_size", 22)),
+                        label_spacing_m=float(params.get("geotiff_label_spacing", 40.0)),
+                        minor_color=str(params.get("geotiff_minor_color", "#ffd800cc")),
+                        major_color=str(params.get("geotiff_major_color", "#00ff00ff")),
+                        label_color=str(params.get("geotiff_label_color", "#000000ff")),
+                    )
+                    p = out_dir / f"{base_name}_contours.tif"
+                    C.write_geotiff(
+                        result, p, style,
+                        label_positive_depth=label_pos,
+                        progress=sub(step_idx, "geotiff"),
+                    )
+                    outputs.append({"path": str(p), "format": "geotiff"})
+                elif step == "asc":
+                    p = out_dir / f"{base_name}_dem.asc"
+                    C.write_ascii_dem(result.dem, result.z_smooth, p, epsg=result.epsg)
+                    outputs.append({"path": str(p), "format": "asc"})
+
+            names = ", ".join(Path(o["path"]).name for o in outputs)
+            summary = f"wrote {len(outputs)} file(s): {names}"
+            with self.contour_lock:
+                self.contour_state.update(
+                    {
+                        "phase": "done",
+                        "stage": "done",
+                        "progress": 1.0,
+                        "elapsed": time.perf_counter() - t0,
+                        "outputs": outputs,
+                        "summary": summary,
+                    }
+                )
+        except Exception as e:
+            self.contour_state.update(
                 {
                     "phase": "error",
                     "stage": "error",

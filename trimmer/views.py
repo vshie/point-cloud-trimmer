@@ -27,6 +27,13 @@ CROSS_SECTION_PLOT_CAP = 100_000
 DEPTH_BINS = 300
 POWER_BINS = 200
 
+# Vertex budget for the contour preview trace so browsers stay responsive.
+CONTOUR_PREVIEW_VERTEX_CAP = 60_000
+# Number of majors to label on the preview.
+CONTOUR_PREVIEW_LABEL_CAP = 40
+# Max heatmap dimension for the DEM background in the preview.
+CONTOUR_PREVIEW_HEATMAP_MAX = 500
+
 # Viridis palette as an explicit hex list. datashader's `tf.shade(cmap=...)`
 # takes a list of colors (or a bokeh/colorcet palette object), not a name
 # string -- passing "viridis" raises `Unknown color`.
@@ -508,5 +515,164 @@ def transect_3d_figure(
             bgcolor="#111",
             camera=dict(eye=dict(x=1.4, y=-1.4, z=0.9)),
         ),
+    )
+    return fig
+
+
+# --- Contour preview ------------------------------------------------------
+
+
+def contour_preview_figure(result) -> go.Figure:
+    """Preview of a ContourResult in the UI.
+
+    Renders the smoothed DEM as a downsampled heatmap, the auto-detected
+    survey boundary as a bright outline, all minor contours as thin lines,
+    all majors as thicker bright lines, and a bounded number of major
+    labels. Vertices are capped so the browser stays responsive on dense
+    contour sets.
+    """
+    if result is None:
+        return _empty_figure("Contour preview (build contours to see them here)")
+
+    dem = result.dem
+    z = result.z_smooth
+
+    # Downsample the DEM to at most CONTOUR_PREVIEW_HEATMAP_MAX on the long axis.
+    step_y = max(1, int(np.ceil(dem.ny / CONTOUR_PREVIEW_HEATMAP_MAX)))
+    step_x = max(1, int(np.ceil(dem.nx / CONTOUR_PREVIEW_HEATMAP_MAX)))
+    z_ds = z[::step_y, ::step_x]
+    xs = dem.utm_x_centers()[::step_x]
+    ys = dem.utm_y_centers()[::step_y]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Heatmap(
+            x=xs,
+            y=ys,
+            z=z_ds,
+            colorscale="Viridis",
+            colorbar=dict(title="alt (m)", thickness=12),
+            zauto=True,
+            hovertemplate=(
+                "E=%{x:.1f} m<br>N=%{y:.1f} m<br>alt=%{z:.2f} m<extra></extra>"
+            ),
+            showscale=True,
+            zsmooth="best",
+        )
+    )
+
+    # Minor lines: pooled into a single scattergl trace to keep the callback fast.
+    minor_x: list[float] = []
+    minor_y: list[float] = []
+    minor_verts = 0
+    for L in result.lines:
+        if L.is_major:
+            continue
+        if minor_verts + L.xy.shape[0] + 1 > CONTOUR_PREVIEW_VERTEX_CAP // 2:
+            break
+        minor_x.extend(L.xy[:, 0].tolist())
+        minor_y.extend(L.xy[:, 1].tolist())
+        minor_x.append(None)
+        minor_y.append(None)
+        minor_verts += L.xy.shape[0] + 1
+    if minor_x:
+        fig.add_trace(
+            go.Scattergl(
+                x=minor_x,
+                y=minor_y,
+                mode="lines",
+                line=dict(color="rgba(255, 220, 150, 0.55)", width=0.8),
+                hoverinfo="skip",
+                showlegend=False,
+                name="minor",
+            )
+        )
+
+    # Major lines and labels.
+    major_x: list[float] = []
+    major_y: list[float] = []
+    label_xs: list[float] = []
+    label_ys: list[float] = []
+    label_texts: list[str] = []
+    major_verts = 0
+    majors = [L for L in result.lines if L.is_major]
+    # Sort majors by length descending so the longest lines get labels first.
+    majors_sorted = sorted(majors, key=lambda L: -L.xy.shape[0])
+    labels_placed = 0
+    for L in majors_sorted:
+        if major_verts + L.xy.shape[0] + 1 > CONTOUR_PREVIEW_VERTEX_CAP:
+            break
+        major_x.extend(L.xy[:, 0].tolist())
+        major_y.extend(L.xy[:, 1].tolist())
+        major_x.append(None)
+        major_y.append(None)
+        major_verts += L.xy.shape[0] + 1
+        if labels_placed < CONTOUR_PREVIEW_LABEL_CAP and L.xy.shape[0] >= 4:
+            mid = L.xy.shape[0] // 2
+            label_xs.append(float(L.xy[mid, 0]))
+            label_ys.append(float(L.xy[mid, 1]))
+            depth_val = -L.level
+            label_texts.append(f"{depth_val:.1f}")
+            labels_placed += 1
+
+    if major_x:
+        fig.add_trace(
+            go.Scattergl(
+                x=major_x,
+                y=major_y,
+                mode="lines",
+                line=dict(color="rgba(255, 255, 255, 0.95)", width=1.8),
+                hoverinfo="skip",
+                showlegend=False,
+                name="major",
+            )
+        )
+    if label_xs:
+        fig.add_trace(
+            go.Scattergl(
+                x=label_xs,
+                y=label_ys,
+                mode="text",
+                text=label_texts,
+                textfont=dict(color="#ffffff", size=11),
+                hoverinfo="skip",
+                showlegend=False,
+                name="labels",
+            )
+        )
+
+    # Boundary outline on top of the heatmap.
+    for r in result.boundary:
+        fig.add_trace(
+            go.Scattergl(
+                x=r[:, 0],
+                y=r[:, 1],
+                mode="lines",
+                line=dict(color="#4fc3f7", width=1.5, dash="dot"),
+                hoverinfo="skip",
+                showlegend=False,
+                name="boundary",
+            )
+        )
+
+    ux_min, uy_min, ux_max, uy_max = result.utm_bounds()
+    n_major = sum(1 for L in result.lines if L.is_major)
+    n_minor = sum(1 for L in result.lines if not L.is_major)
+    title = (
+        f"Contour preview  minor={result.minor_interval:g} m  "
+        f"major={result.major_interval:g} m  ({n_major} major / {n_minor} minor)"
+    )
+    fig.update_layout(
+        template="plotly_dark",
+        margin=dict(l=50, r=20, t=40, b=40),
+        title=title,
+        xaxis=dict(title="easting (UTM m)", range=[ux_min, ux_max], constrain="domain"),
+        yaxis=dict(
+            title="northing (UTM m)",
+            range=[uy_min, uy_max],
+            scaleanchor="x",
+            scaleratio=1,
+        ),
+        dragmode="pan",
     )
     return fig

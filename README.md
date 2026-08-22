@@ -27,6 +27,8 @@ Python 3.11 or newer is required.
 
 ## Run
 
+CLI (one CSV already on disk):
+
 ```bash
 python -m scripts.run /path/to/2026-05-09-23-43.csv
 ```
@@ -36,6 +38,35 @@ Then open <http://127.0.0.1:8050> in a browser. Options:
 - `--port 8060` — serve on a different port
 - `--host 0.0.0.0` — bind to all interfaces
 - `--debug` — Dash debug mode
+
+macOS launcher (file picker, optional combine, then a button that opens
+the browser):
+
+```bash
+python -m scripts.macos
+```
+
+On open it asks for one or more CSVs. Several files are concatenated in
+filename order into `<first>_to_<last>_combined.csv` next to the first
+selection (same streaming join used for multi-pass surveys). One file is
+used as-is. **Open in Browser** then starts the local Dash server and
+opens the trimmer.
+
+## macOS app
+
+A double-clickable `Omniscan3D Trimmer.app` is the same launcher, frozen
+with PyInstaller. Build it on the Mac that will run it (Apple Silicon vs
+Intel):
+
+```bash
+pip install -r requirements-macos.txt
+python -m scripts.build_macos
+```
+
+The bundle lands at `dist/Omniscan3D Trimmer.app`. Unsigned builds are
+blocked by Gatekeeper until you right-click → Open, or
+`xattr -cr dist/Omniscan3D\ Trimmer.app`. Close the launcher window to
+stop the server.
 
 ## Workflow
 
@@ -209,7 +240,90 @@ flowchart LR
     Mask --> DEM["streaming grid (UTM east/north + depth)"]
     DEM --> OutTif[(GeoTIFF / .asc)]
     DEM --> OutKmz[(KMZ ground overlay)]
+    Mask --> Grid["DEM grid (lexsort per-cell median)"]
+    Grid --> Boundary["auto XY footprint (closing + labels)"]
+    Boundary --> ContourGen["contourpy + RDP simplify"]
+    ContourGen --> GPKG[(".gpkg vector layers")]
+    ContourGen --> GTIFF[(".tif transparent overlay")]
 ```
+
+## Contour map generation
+
+A **Contour map** panel sits at the bottom of the page and appears
+automatically once you have a trimmed CSV — either because you loaded a
+`_trimmed.csv` file directly, or because the current session's export
+just finished. It grids the current keep-mask against the CSV's UTM
+easting/northing columns and traces contour lines that you can drop
+into QGIS by drag-and-drop.
+
+Two output formats are available, and you can pick either or both:
+
+- **GeoPackage (`_contours.gpkg`)** — one file with three vector layers:
+  `contours_minor`, `contours_major` (both `LineString`, with `elev`,
+  `depth`, `label`, `interval`, `kind` fields), and `survey_boundary`
+  (`Polygon`, the auto-detected coverage footprint). A `layer_styles`
+  table with `useAsDefault=1` embeds a QML for each layer so QGIS shows
+  majors thicker + labelled, minors thin, and the boundary as a dashed
+  outline without any manual styling. Stays crisp at any zoom because
+  QGIS re-renders the vectors.
+- **GeoTIFF (`_contours.tif`)** — a transparent-background RGBA raster
+  of just the contour lines with rotated along-line major labels
+  (halo'd for readability), georeferenced with explicit GeoTIFF tags
+  (`ModelPixelScale`, `ModelTiepoint`, `GeoKeyDirectory`). Drops onto
+  any basemap as a finished overlay with zero styling dependency. Line
+  widths and label sizes bake in at the chosen resolution, so zoom
+  scales them like an image rather than re-rendering.
+
+An optional **DEM sidecar** (`_dem.asc` + `.prj`) can be emitted for
+the underlying gridded surface, importable as a raster in QGIS.
+
+### Pipeline
+
+1. Stream the two UTM columns from the source CSV (~10 s for a 4 GB
+   file). Cached across builds.
+2. Grid the kept points via a single `np.lexsort((depth, cell_id))`;
+   each cell's aggregate (median / mean / percentile) is vectorised on
+   the sorted runs.
+3. Auto-detect the surveyed XY footprint: min-points occupancy →
+   morphological closing to bridge gaps → optional fill_holes →
+   connected-component labelling → drop regions below a minimum area.
+4. Fill small NaN gaps by nearest-neighbour (capped by `max_fill_m`)
+   and apply a NaN-aware Gaussian smooth.
+5. Trace contours with `contourpy` on the coverage-masked grid; RDP
+   simplify and drop polylines shorter than `min_length_m`.
+6. Write the selected output format(s).
+
+### Parameters (both UI and CLI)
+
+- **Contour intervals**: `minor` (m, default 0.5), `major` (m, default
+  2.0). Major must be an integer multiple of minor. Majors are the
+  labelled ones.
+- **Mesh**: `cell` (m, default 0.5), `agg` (median/mean/percentile,
+  default median), `percentile`, `min pts/cell` (default 3),
+  `smooth sigma` (m, default 1.0), `max fill distance` (m, default 1.5).
+- **Boundary**: `gap bridge` (m, default 1.0), `min region area`
+  (m^2, default 25), `fill interior holes` (default on).
+- **Cleanup**: `simplify tolerance` (m, default 0.15), `min contour
+  length` (m, default 5.0).
+- **GeoTIFF only**: `resolution` (m/px, default 0.10), `minor width`
+  (px, default 1.0), `major width` (px, default 2.0), `label size`
+  (px, default 16), `label spacing` (m, default 40).
+- **Labels**: `label as positive depth` (default on) writes labels as
+  positive numbers (e.g. `12.0` for -12 m altitude) so contour maps
+  read the way sailors expect.
+
+### CLI
+
+```bash
+python -m scripts.contours /path/to/2026-05-09-23-43_trimmed.csv \
+    --minor 0.5 --major 2.0 --cell 0.5 \
+    --format both --include-dem
+```
+
+Outputs land next to the input CSV as
+`<stem>_contours.gpkg`, `<stem>_contours.tif`, and (with
+`--include-dem`) `<stem>_dem.asc`. `python -m scripts.contours --help`
+lists every knob.
 
 ## Out of scope
 
@@ -218,28 +332,38 @@ flowchart LR
   KMZ, warps to WGS84 — but the app does no datum/projection
   transforms of its own beyond that.
 - 3D point-cloud visualization (this tool is 2D map + cross-section).
-- Multi-file sessions or saving/loading filter recipes.
+- Saving/loading filter recipes.
 - Sound-velocity refraction correction and full CUBE/uncertainty
   modeling.
 - Honoring the `classification` column or filtering by `channel`.
+- Windows / Linux app bundles (the desktop launcher is macOS-only).
 
 ## Project layout
 
 ```
 point-cloud-trimmer/
   requirements.txt
+  requirements-macos.txt   # runtime deps + PyInstaller (Mac .app build)
   README.md
+  packaging/
+    macos.spec             # PyInstaller spec for Omniscan3D Trimmer.app
   trimmer/
     __init__.py
-    data.py       # pyarrow load, in-memory state, threaded streaming CSV + DEM export
+    data.py       # pyarrow load, in-memory state, threaded CSV/DEM export + contour runner
     dem.py        # gridding + GeoTIFF / Esri ASCII Grid / KMZ writers
     filters.py    # pure keep-mask transforms (9 filters + ping spec parser)
     geom.py       # compass heading, along/across, corridor
-    views.py      # Plotly figure builders (Datashader top-down, hists, scattergl)
-    app.py        # Dash layout + callbacks (incl. clientside hover marker)
+    contours.py   # DEM gridding, boundary detection, contour tracing, GeoPackage + GeoTIFF writers
+    views.py      # Plotly figure builders (Datashader top-down, hists, scattergl, contour preview)
+    app.py        # Dash layout + callbacks (incl. clientside hover marker, contour panel, download endpoint)
+    combine.py    # streaming multi-CSV concatenate (header-once)
+    launcher.py   # macOS Tk launcher: pick CSVs, combine, open browser
     assets/
       style.css   # dark-theme overrides for inputs, sliders, tooltips
   scripts/
     __init__.py
-    run.py        # CLI entry point
+    run.py        # CLI entry point (Dash trimmer app)
+    macos.py      # desktop launcher entry point
+    build_macos.py  # freeze dist/Omniscan3D Trimmer.app
+    contours.py   # CLI entry point (headless contour generation)
 ```

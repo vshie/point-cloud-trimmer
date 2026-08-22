@@ -11,11 +11,14 @@ State model:
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote as _urlquote
 
 import numpy as np
 from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
+from flask import abort, send_from_directory
 
 from . import data as data_module
 from . import filters as F
@@ -31,6 +34,15 @@ _TIP_GROUP = {
     "gap": "6px",
     "cursor": "help",
 }
+
+
+# Whether the loaded CSV should reveal the Contour panel on initial page load.
+def _contour_panel_initially_visible(csv_path: Path) -> bool:
+    stem = csv_path.stem.lower()
+    if "_trimmed" in stem or stem.endswith("trimmed"):
+        return True
+    sibling = csv_path.with_name(csv_path.stem + "_trimmed.csv")
+    return sibling.exists()
 
 
 # --- helpers --------------------------------------------------------------
@@ -94,16 +106,25 @@ def build_layout(ds: data_module.Dataset) -> html.Div:
     y_min, y_max = float(ds.north.min()), float(ds.north.max())
     diag = float(np.hypot(x_max - x_min, y_max - y_min))
 
+    # The top region is a fixed-100vh grid so the collapsible contour
+    # panel below can grow / shrink without ever squeezing the map + tabs.
     return html.Div(
         style={
-            "display": "grid",
-            "gridTemplateRows": "auto auto auto 1fr",
-            "height": "100vh",
             "fontFamily": "system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
             "backgroundColor": "#111",
             "color": "#eee",
+            "minHeight": "100vh",
         },
         children=[
+            html.Div(
+                id="top-region",
+                style={
+                    "display": "grid",
+                    "gridTemplateRows": "auto auto auto minmax(0, 1fr)",
+                    "height": "100vh",
+                    "overflow": "hidden",
+                },
+                children=[
             # Top bar -----------------------------------------------------
             html.Div(
                 style={
@@ -751,6 +772,15 @@ def build_layout(ds: data_module.Dataset) -> html.Div:
                     ),
                 ],
             ),
+                ],
+            ),
+            # Contour panel (gated on the loaded CSV being a trimmed file
+            # or on the export completing during this session). Rendered
+            # as a collapsible <details> so expanding it grows the page
+            # below the fixed-100vh top region instead of resizing it.
+            # `_reveal_contour_panel` opens it after a successful export.
+            _contour_panel(ds),
+
             # Hidden state stores ---------------------------------------
             dcc.Store(id="mask-version", data=0),
             dcc.Store(id="heading-store"),
@@ -762,6 +792,303 @@ def build_layout(ds: data_module.Dataset) -> html.Div:
                     x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max,
                     z_min=z_min, z_max=z_max, p_min=p_min, p_max=p_max,
                 ),
+            ),
+            dcc.Store(id="contour-result-version", data=0),
+        ],
+    )
+
+
+def _contour_panel(ds: data_module.Dataset) -> html.Div:
+    """Bottom-of-page panel: DEM gridding, contour generation and export.
+
+    Kept fully self-contained so it can be lifted or hidden without
+    touching the rest of the layout.
+    """
+    visible = _contour_panel_initially_visible(ds.csv_path)
+
+    def _num(id_: str, value, step, min_: Optional[float] = None, max_: Optional[float] = None, width: str = "80px"):
+        return dcc.Input(
+            id=id_, type="number", value=value, step=step,
+            min=min_, max=max_, style={"width": width},
+        )
+
+    def _label(text: str, tooltip: str = ""):
+        return html.Label(text, title=tooltip, style={"whiteSpace": "nowrap"})
+
+    section_style = {
+        "display": "flex",
+        "flexWrap": "wrap",
+        "gap": "10px",
+        "alignItems": "center",
+        "padding": "6px 10px",
+        "backgroundColor": "#161616",
+        "borderRadius": "4px",
+    }
+
+    # Rendered as <details> so the panel is a native disclosure widget:
+    # collapsed it is just the summary bar (does not touch the top region),
+    # expanded it grows the page below without resizing the map + tabs.
+    return html.Details(
+        id="contour-panel",
+        open=visible,
+        style={
+            "display": "block" if visible else "none",
+            "borderTop": "2px solid #444",
+            "backgroundColor": "#141414",
+        },
+        children=[
+            html.Summary(
+                "Contour map",
+                style={
+                    "padding": "10px 14px",
+                    "cursor": "pointer",
+                    "userSelect": "none",
+                    "fontSize": "14px",
+                    "fontWeight": "600",
+                    "color": "#eee",
+                    "backgroundColor": "#161616",
+                },
+            ),
+            html.Div(
+                style={
+                    "display": "grid",
+                    "gridTemplateColumns": "minmax(0, 1fr) minmax(0, 1fr)",
+                    "gap": "10px",
+                    "padding": "10px 14px",
+                },
+                children=[
+            # Left column: controls and status.
+            html.Div(
+                style={"display": "flex", "flexDirection": "column", "gap": "8px", "minWidth": 0},
+                children=[
+                    html.Div(
+                        style={"display": "flex", "gap": "12px", "alignItems": "center"},
+                        children=[
+                            html.Div("Contour map", style={"fontWeight": "bold", "fontSize": "15px"}),
+                            html.Span(id="contour-status", style={"color": "#9cf", "fontSize": "12px"}),
+                        ],
+                    ),
+
+                    # Contour intervals -----------------------------------
+                    html.Div(
+                        style=section_style,
+                        children=[
+                            _label("Contour intervals:"),
+                            _label("minor (m):", "Depth spacing between minor contours."),
+                            _num("contour-minor", 0.5, 0.1, 0.05, None, "72px"),
+                            _label("major (m):", "Depth spacing between major (labelled) contours."),
+                            _num("contour-major", 2.0, 0.5, 0.1, None, "72px"),
+                            dcc.Checklist(
+                                id="contour-label-depth",
+                                options=[{"label": " label as positive depth", "value": "on"}],
+                                value=["on"],
+                                style={"marginLeft": "12px", "color": "#ccc"},
+                            ),
+                        ],
+                    ),
+
+                    # Mesh -------------------------------------------------
+                    html.Div(
+                        style=section_style,
+                        children=[
+                            _label("Mesh:"),
+                            _label("cell (m):", "DEM cell size."),
+                            _num("contour-cell", 0.5, 0.1, 0.05, None, "72px"),
+                            _label("aggregation:", "Per-cell reduction of the raw points."),
+                            dcc.Dropdown(
+                                id="contour-agg",
+                                options=[
+                                    {"label": "median", "value": "median"},
+                                    {"label": "mean", "value": "mean"},
+                                    {"label": "percentile", "value": "percentile"},
+                                ],
+                                value="median",
+                                clearable=False,
+                                style={"width": "130px", "color": "#111"},
+                            ),
+                            _label("percentile:", "Only used when aggregation = percentile."),
+                            _num("contour-pct", 50.0, 5.0, 0.0, 100.0, "72px"),
+                            _label("min pts/cell:", "Cells below this get treated as empty."),
+                            _num("contour-min-pts", 3, 1, 1, None, "72px"),
+                            _label("smooth sigma (m):", "Gaussian smoothing radius before contouring."),
+                            _num("contour-smooth", 1.0, 0.1, 0.0, None, "72px"),
+                            _label("max fill (m):", "Fill NaN gaps up to this distance via nearest-neighbour."),
+                            _num("contour-fill", 1.5, 0.1, 0.0, None, "72px"),
+                        ],
+                    ),
+
+                    # Boundary --------------------------------------------
+                    html.Div(
+                        style=section_style,
+                        children=[
+                            _label("Boundary:"),
+                            _label("gap bridge (m):", "Radius of the morphological closing used to bridge survey-line gaps."),
+                            _num("contour-bridge", 1.0, 0.1, 0.0, None, "72px"),
+                            _label("min region (m^2):", "Discard survey regions smaller than this."),
+                            _num("contour-min-region", 25.0, 5.0, 0.0, None, "80px"),
+                            dcc.Checklist(
+                                id="contour-fill-holes",
+                                options=[{"label": " fill interior holes", "value": "on"}],
+                                value=["on"],
+                                style={"marginLeft": "12px", "color": "#ccc"},
+                            ),
+                        ],
+                    ),
+
+                    # Cleanup ---------------------------------------------
+                    html.Div(
+                        style=section_style,
+                        children=[
+                            _label("Cleanup:"),
+                            _label("simplify (m):", "Douglas-Peucker tolerance."),
+                            _num("contour-simplify", 0.15, 0.05, 0.0, None, "72px"),
+                            _label("min length (m):", "Drop polylines shorter than this."),
+                            _num("contour-min-length", 5.0, 1.0, 0.0, None, "72px"),
+                        ],
+                    ),
+
+                    html.Div(
+                        style={"display": "flex", "gap": "10px", "alignItems": "center", "marginTop": "6px"},
+                        children=[
+                            html.Button(
+                                "Build contours",
+                                id="btn-contour-build",
+                                n_clicks=0,
+                                style={
+                                    "backgroundColor": "#1976d2",
+                                    "color": "white",
+                                    "border": "none",
+                                    "padding": "6px 12px",
+                                    "cursor": "pointer",
+                                    "fontWeight": "bold",
+                                },
+                            ),
+                            html.Span(
+                                id="contour-build-progress",
+                                style={"color": "#9cf", "fontSize": "12px"},
+                            ),
+                            dcc.Interval(
+                                id="contour-interval",
+                                interval=750,
+                                n_intervals=0,
+                                disabled=True,
+                            ),
+                        ],
+                    ),
+
+                    # Output format & write --------------------------------
+                    html.Div(
+                        style={
+                            **section_style,
+                            "flexDirection": "column",
+                            "alignItems": "stretch",
+                            "marginTop": "8px",
+                        },
+                        children=[
+                            html.Div(
+                                style={"display": "flex", "gap": "16px", "alignItems": "center", "flexWrap": "wrap"},
+                                children=[
+                                    _label("Output format:"),
+                                    dcc.RadioItems(
+                                        id="contour-format",
+                                        options=[
+                                            {"label": " GeoPackage (.gpkg)", "value": "gpkg"},
+                                            {"label": " GeoTIFF (transparent overlay)", "value": "geotiff"},
+                                            {"label": " Both", "value": "both"},
+                                        ],
+                                        value="gpkg",
+                                        inline=True,
+                                        style={"color": "#ccc"},
+                                        labelStyle={"marginRight": "12px"},
+                                    ),
+                                    dcc.Checklist(
+                                        id="contour-include-dem",
+                                        options=[{"label": " also write DEM (.asc)", "value": "on"}],
+                                        value=[],
+                                        style={"color": "#ccc"},
+                                    ),
+                                ],
+                            ),
+                            html.Div(
+                                id="contour-geotiff-options",
+                                style={
+                                    "display": "none",
+                                    "gap": "10px",
+                                    "alignItems": "center",
+                                    "flexWrap": "wrap",
+                                    "padding": "4px 6px",
+                                    "backgroundColor": "#101010",
+                                    "borderRadius": "4px",
+                                },
+                                children=[
+                                    _label("GeoTIFF resolution (m/px):"),
+                                    _num("contour-tif-res", 0.10, 0.02, 0.02, None, "80px"),
+                                    _label("minor width (px):"),
+                                    _num("contour-tif-minor-w", 1.0, 0.5, 0.5, None, "72px"),
+                                    _label("major width (px):"),
+                                    _num("contour-tif-major-w", 2.5, 0.5, 0.5, None, "72px"),
+                                    _label("label size (px):"),
+                                    _num("contour-tif-label-size", 22, 1, 6, None, "72px"),
+                                    _label("label spacing (m):"),
+                                    _num("contour-tif-label-spacing", 40.0, 5.0, 5.0, None, "72px"),
+                                    _label("minor color:"),
+                                    dcc.Input(
+                                        id="contour-tif-minor-color",
+                                        type="color", value="#ffd800",
+                                        style={"width": "40px", "height": "24px", "padding": 0, "border": "none", "background": "transparent"},
+                                    ),
+                                    _label("major color:"),
+                                    dcc.Input(
+                                        id="contour-tif-major-color",
+                                        type="color", value="#00ff00",
+                                        style={"width": "40px", "height": "24px", "padding": 0, "border": "none", "background": "transparent"},
+                                    ),
+                                    _label("label color:"),
+                                    dcc.Input(
+                                        id="contour-tif-label-color",
+                                        type="color", value="#000000",
+                                        style={"width": "40px", "height": "24px", "padding": 0, "border": "none", "background": "transparent"},
+                                    ),
+                                ],
+                            ),
+                            html.Div(
+                                style={"display": "flex", "gap": "10px", "alignItems": "center", "marginTop": "4px"},
+                                children=[
+                                    html.Button(
+                                        "Write output",
+                                        id="btn-contour-write",
+                                        n_clicks=0,
+                                        style={
+                                            "backgroundColor": "#2e7d32",
+                                            "color": "white",
+                                            "border": "none",
+                                            "padding": "6px 12px",
+                                            "cursor": "pointer",
+                                            "fontWeight": "bold",
+                                        },
+                                        disabled=True,
+                                    ),
+                                    html.Span(id="contour-write-progress", style={"color": "#9e9", "fontSize": "12px"}),
+                                ],
+                            ),
+                            html.Div(id="contour-downloads", style={"marginTop": "6px", "display": "flex", "flexDirection": "column", "gap": "4px"}),
+                        ],
+                    ),
+                ],
+            ),
+
+            # Right column: preview.
+            html.Div(
+                style={"display": "flex", "flexDirection": "column", "minWidth": 0},
+                children=[
+                    dcc.Graph(
+                        id="contour-preview",
+                        config={"displaylogo": False},
+                        style={"height": "620px"},
+                    ),
+                ],
+            ),
+                ],
             ),
         ],
     )
@@ -1452,11 +1779,351 @@ def register_callbacks(app: Dash) -> None:
         return no_update, True, False, False, False, no_update, no_update
 
 
+    # --- Contour panel callbacks ----------------------------------------
+
+    @app.callback(
+        Output("contour-geotiff-options", "style"),
+        Input("contour-format", "value"),
+        prevent_initial_call=False,
+    )
+    def _show_geotiff_options(fmt):
+        show = fmt in ("geotiff", "both")
+        return {
+            "display": "flex" if show else "none",
+            "gap": "10px",
+            "alignItems": "center",
+            "flexWrap": "wrap",
+            "padding": "4px 6px",
+            "backgroundColor": "#101010",
+            "borderRadius": "4px",
+        }
+
+    @app.callback(
+        Output("contour-panel", "style"),
+        Output("contour-panel", "open"),
+        Input("export-interval", "n_intervals"),
+        State("contour-panel", "style"),
+        State("contour-panel", "open"),
+        prevent_initial_call=True,
+    )
+    def _reveal_contour_panel(_n, current_style, is_open):
+        ds = data_module.get()
+        current_style = dict(current_style or {})
+        # Already visible? nothing to do.
+        if current_style.get("display") == "block":
+            return no_update, no_update
+        if ds.export_state.get("phase") == "done":
+            current_style["display"] = "block"
+            # Auto-expand on the first reveal so the user immediately sees
+            # the contour controls; they can collapse it manually afterward.
+            return current_style, True
+        return no_update, no_update
+
+    @app.callback(
+        Output("contour-build-progress", "children"),
+        Output("contour-interval", "disabled"),
+        Output("btn-contour-build", "disabled"),
+        Input("btn-contour-build", "n_clicks"),
+        State("contour-cell", "value"),
+        State("contour-agg", "value"),
+        State("contour-pct", "value"),
+        State("contour-min-pts", "value"),
+        State("contour-smooth", "value"),
+        State("contour-fill", "value"),
+        State("contour-bridge", "value"),
+        State("contour-min-region", "value"),
+        State("contour-fill-holes", "value"),
+        State("contour-simplify", "value"),
+        State("contour-min-length", "value"),
+        State("contour-minor", "value"),
+        State("contour-major", "value"),
+        prevent_initial_call=True,
+    )
+    def _start_contour_build(
+        _n, cell, agg, pct, min_pts, smooth, fill_dist,
+        bridge, min_region, fill_holes, simplify, min_length,
+        minor, major,
+    ):
+        ds = data_module.get()
+        if ds.is_contouring():
+            return "contours: already running", False, True
+
+        try:
+            if minor is None or float(minor) <= 0:
+                raise ValueError("minor interval must be > 0")
+            if major is None or float(major) <= 0:
+                raise ValueError("major interval must be > 0")
+            ratio = float(major) / float(minor)
+            if abs(ratio - round(ratio)) > 1e-4:
+                raise ValueError(
+                    f"major ({major}) must be an integer multiple of minor ({minor})"
+                )
+        except (ValueError, TypeError) as e:
+            return f"contours: bad intervals -- {e}", True, False
+
+        params = {
+            "cell": float(cell or 0.5),
+            "agg": str(agg or "median"),
+            "percentile": float(pct or 50.0),
+            "min_pts_per_cell": int(min_pts or 3),
+            "gap_bridge_m": float(bridge or 1.0),
+            "fill_holes": ("on" in (fill_holes or [])),
+            "min_region_m2": float(min_region or 25.0),
+            "max_fill_m": float(fill_dist or 1.5),
+            "smooth_sigma_m": float(smooth or 1.0),
+            "minor_interval": float(minor),
+            "major_interval": float(major),
+            "simplify_tol_m": float(simplify or 0.15),
+            "min_length_m": float(min_length or 5.0),
+        }
+        started = ds.start_contour_build(params)
+        if not started:
+            return "contours: already running", False, True
+        return "contours: starting...", False, True
+
+    @app.callback(
+        Output("contour-status", "children"),
+        Output("contour-build-progress", "children", allow_duplicate=True),
+        Output("contour-write-progress", "children"),
+        Output("contour-interval", "disabled", allow_duplicate=True),
+        Output("btn-contour-build", "disabled", allow_duplicate=True),
+        Output("btn-contour-write", "disabled"),
+        Output("contour-result-version", "data"),
+        Output("contour-downloads", "children"),
+        Input("contour-interval", "n_intervals"),
+        State("contour-result-version", "data"),
+        prevent_initial_call=True,
+    )
+    def _poll_contour(_n, cur_version):
+        ds = data_module.get()
+        s = ds.contour_state
+        phase = s.get("phase", "idle")
+        job = s.get("job", "")
+        version = int(s.get("result_version", 0))
+        summary = s.get("summary", "")
+        outputs = s.get("outputs", []) or []
+
+        build_msg = no_update
+        write_msg = no_update
+        interval_disabled = no_update
+        btn_build_disabled = no_update
+        btn_write_disabled = no_update
+        version_out = no_update if version == (cur_version or 0) else version
+        downloads_out = no_update
+        status = no_update
+
+        if phase == "running":
+            stage = s.get("stage", "")
+            progress = float(s.get("progress", 0.0)) * 100.0
+            elapsed = float(s.get("elapsed", 0.0))
+            if elapsed > 0.5 and progress > 1:
+                eta = elapsed / (progress / 100.0) - elapsed
+                eta_s = f", ETA {_fmt_duration(eta)}"
+            else:
+                eta_s = ""
+            msg = f"{stage}  {progress:5.1f}%  elapsed {_fmt_duration(elapsed)}{eta_s}"
+            if job == "build":
+                build_msg = msg
+            else:
+                write_msg = msg
+            interval_disabled = False
+            btn_build_disabled = True
+            btn_write_disabled = True
+            status = f"running: {job}"
+
+        elif phase == "done":
+            elapsed = float(s.get("elapsed", 0.0))
+            done_msg = f"done in {_fmt_duration(elapsed)}"
+            if job == "build":
+                build_msg = done_msg
+                status = summary
+                # The result just changed; the preview will refresh via the
+                # version store.
+                if ds.contour_result is not None:
+                    btn_write_disabled = False
+            else:
+                write_msg = done_msg
+                if outputs:
+                    links = _download_children(outputs)
+                    downloads_out = links
+                    status = summary
+                btn_write_disabled = False
+            interval_disabled = True
+            btn_build_disabled = False
+
+        elif phase == "error":
+            err = s.get("error", "unknown error")
+            msg = f"error: {err}"
+            if job == "build":
+                build_msg = msg
+            else:
+                write_msg = msg
+            interval_disabled = True
+            btn_build_disabled = False
+            btn_write_disabled = ds.contour_result is None
+            status = msg
+
+        else:
+            interval_disabled = True
+
+        return (
+            status,
+            build_msg,
+            write_msg,
+            interval_disabled,
+            btn_build_disabled,
+            btn_write_disabled,
+            version_out,
+            downloads_out,
+        )
+
+    @app.callback(
+        Output("contour-preview", "figure"),
+        Input("contour-result-version", "data"),
+    )
+    def _render_contour_preview(_v):
+        ds = data_module.get()
+        return views.contour_preview_figure(ds.contour_result)
+
+    @app.callback(
+        Output("contour-write-progress", "children", allow_duplicate=True),
+        Output("contour-interval", "disabled", allow_duplicate=True),
+        Output("btn-contour-write", "disabled", allow_duplicate=True),
+        Output("btn-contour-build", "disabled", allow_duplicate=True),
+        Input("btn-contour-write", "n_clicks"),
+        State("contour-format", "value"),
+        State("contour-include-dem", "value"),
+        State("contour-label-depth", "value"),
+        State("contour-tif-res", "value"),
+        State("contour-tif-minor-w", "value"),
+        State("contour-tif-major-w", "value"),
+        State("contour-tif-label-size", "value"),
+        State("contour-tif-label-spacing", "value"),
+        State("contour-tif-minor-color", "value"),
+        State("contour-tif-major-color", "value"),
+        State("contour-tif-label-color", "value"),
+        prevent_initial_call=True,
+    )
+    def _start_contour_write(
+        _n, fmt, include_dem, label_depth,
+        tif_res, tif_minor_w, tif_major_w, tif_label_size, tif_label_spacing,
+        tif_minor_color, tif_major_color, tif_label_color,
+    ):
+        ds = data_module.get()
+        if ds.contour_result is None:
+            return "write: build contours first", True, True, False
+        if ds.is_contouring():
+            return "already running", False, True, True
+
+        # <input type="color"> returns #RRGGBB; append fixed alpha so that
+        # minors softly fade in dense clusters while majors and labels stay
+        # fully opaque. Users can pick any hue; alpha is handled here.
+        def _with_alpha(hex_str: Optional[str], default_rgb: str, alpha_hex: str) -> str:
+            s = (hex_str or default_rgb).strip().lower()
+            if not s.startswith("#"):
+                s = "#" + s
+            if len(s) == 7:
+                s = s + alpha_hex
+            return s
+
+        params = {
+            "format": str(fmt or "gpkg"),
+            "include_dem": ("on" in (include_dem or [])),
+            "label_positive_depth": ("on" in (label_depth or [])),
+            "geotiff_resolution": float(tif_res or 0.10),
+            "geotiff_minor_width": float(tif_minor_w or 1.0),
+            "geotiff_major_width": float(tif_major_w or 2.5),
+            "geotiff_label_size": int(tif_label_size or 22),
+            "geotiff_label_spacing": float(tif_label_spacing or 40.0),
+            "geotiff_minor_color": _with_alpha(tif_minor_color, "#ffd800", "cc"),
+            "geotiff_major_color": _with_alpha(tif_major_color, "#00ff00", "ff"),
+            "geotiff_label_color": _with_alpha(tif_label_color, "#000000", "ff"),
+            "base_name": ds.csv_path.stem,
+        }
+        out_dir = ds.csv_path.parent
+        started = ds.start_contour_write(out_dir, params)
+        if not started:
+            return "could not start write", True, False, False
+        return "writing...", False, True, True
+
+
+# --- helpers for the contour panel ----------------------------------------
+
+
+def _download_children(outputs: list) -> list:
+    """Turn a list of {path, format} dicts into inline download links."""
+    items: list = []
+    for o in outputs:
+        p = Path(o.get("path", ""))
+        if not p.exists():
+            continue
+        fmt = o.get("format", "").upper()
+        size_kb = p.stat().st_size / 1024
+        if size_kb >= 1024:
+            size_s = f"{size_kb/1024:.1f} MB"
+        else:
+            size_s = f"{size_kb:.1f} KB"
+        href = f"/contours/download/{_urlquote(p.name)}"
+        items.append(
+            html.Div(
+                style={"display": "flex", "gap": "8px", "alignItems": "baseline"},
+                children=[
+                    html.A(
+                        p.name,
+                        href=href,
+                        download=p.name,
+                        style={"color": "#9cf", "textDecoration": "underline"},
+                    ),
+                    html.Span(f"({fmt}, {size_s})", style={"color": "#888", "fontSize": "11px"}),
+                ],
+            )
+        )
+    if not items:
+        return [html.Span("no outputs to link", style={"color": "#888", "fontSize": "12px"})]
+    return items
+
+
 # --- entry point ----------------------------------------------------------
+
+def _register_download_endpoint(app: Dash, out_dir: Path) -> None:
+    """Serve files from `out_dir` at /contours/download/<name>.
+
+    The output directory is fixed at app construction so path traversal
+    cannot reach unrelated parts of the filesystem; each requested file is
+    resolved and rechecked to sit strictly under `out_dir`.
+    """
+    out_dir_resolved = out_dir.resolve()
+
+    @app.server.route("/contours/download/<path:name>")
+    def _contour_download(name: str):
+        candidate = (out_dir_resolved / name).resolve()
+        try:
+            candidate.relative_to(out_dir_resolved)
+        except ValueError:
+            abort(404)
+        if not candidate.exists() or not candidate.is_file():
+            abort(404)
+        return send_from_directory(
+            str(out_dir_resolved), candidate.name, as_attachment=True
+        )
+
+
+def _assets_folder() -> Path:
+    """Resolve `trimmer/assets` for both source checkouts and a frozen .app."""
+    here = Path(__file__).resolve().parent / "assets"
+    if here.is_dir():
+        return here
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        alt = Path(meipass) / "trimmer" / "assets"
+        if alt.is_dir():
+            return alt
+    return here
+
 
 def build_app(csv_path: str | Path) -> Dash:
     ds = data_module.load(csv_path)
-    assets_path = (Path(__file__).parent / "assets").resolve()
+    assets_path = _assets_folder()
     app = Dash(
         __name__,
         title=f"Omniscan3D Trimmer - {ds.csv_path.name}",
@@ -1464,4 +2131,5 @@ def build_app(csv_path: str | Path) -> Dash:
     )
     app.layout = build_layout(ds)
     register_callbacks(app)
+    _register_download_endpoint(app, ds.csv_path.parent)
     return app
