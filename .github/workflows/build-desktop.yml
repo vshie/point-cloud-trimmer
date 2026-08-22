@@ -21,13 +21,13 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
-            requirements-macos.txt
+            requirements-desktop.txt
 
       - name: Install dependencies
-        run: pip install -r requirements-macos.txt
+        run: pip install -r requirements-desktop.txt
 
       - name: Build Omniscan3D Trimmer.app
-        run: python -m scripts.build_macos
+        run: python -m scripts.build_desktop
 
       - name: Zip app bundle
         run: |
@@ -43,10 +43,72 @@ jobs:
           path: dist/Omniscan3D-Trimmer-macOS-*.zip
           if-no-files-found: error
 
-  # windows:
-  #   name: Windows
-  #   runs-on: windows-latest
-  #
-  # linux:
-  #   name: Linux
-  #   runs-on: ubuntu-latest
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-desktop.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-desktop.txt
+
+      - name: Build Omniscan3D Trimmer
+        run: python -m scripts.build_desktop
+
+      - name: Zip onedir folder
+        shell: bash
+        run: |
+          python -c "import shutil; shutil.make_archive('dist/Omniscan3D-Trimmer-windows-amd64', 'zip', 'dist', 'Omniscan3D Trimmer')"
+          ls -lh dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Omniscan3D-Trimmer-windows
+          path: dist/Omniscan3D-Trimmer-windows-amd64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system Python, Tk, and compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            python3 python3-venv python3-pip python3-tk python3-dev \
+            gcc g++ libgomp1 zip
+
+      - name: Create venv and install dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -U pip
+          .venv/bin/pip install -r requirements-desktop.txt
+
+      - name: Verify tkinter
+        run: .venv/bin/python -c "import tkinter; print('tk', tkinter.TkVersion)"
+
+      - name: Build Omniscan3D Trimmer
+        run: .venv/bin/python -m scripts.build_desktop
+
+      - name: Zip onedir folder
+        run: |
+          python3 -c "import shutil; shutil.make_archive('dist/Omniscan3D-Trimmer-linux-x86_64', 'zip', 'dist', 'Omniscan3D Trimmer')"
+          ls -lh dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Omniscan3D-Trimmer-linux
+          path: dist/Omniscan3D-Trimmer-linux-x86_64.zip
+          if-no-files-found: error

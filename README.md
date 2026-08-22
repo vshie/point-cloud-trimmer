@@ -39,11 +39,11 @@ Then open <http://127.0.0.1:8050> in a browser. Options:
 - `--host 0.0.0.0` — bind to all interfaces
 - `--debug` — Dash debug mode
 
-macOS launcher (file picker, optional combine, then a button that opens
-the browser):
+macOS / Windows / Linux launcher (file picker, optional combine, then a
+button that opens the browser):
 
 ```bash
-python -m scripts.macos
+python -m scripts.desktop
 ```
 
 On open it asks for one or more CSVs. Several files are concatenated in
@@ -52,25 +52,30 @@ selection (same streaming join used for multi-pass surveys). One file is
 used as-is. **Open in Browser** then starts the local Dash server and
 opens the trimmer.
 
-## macOS app
+## Desktop app
 
-A double-clickable `Omniscan3D Trimmer.app` is the same launcher, frozen
-with PyInstaller. Build it on the Mac that will run it (Apple Silicon vs
-Intel):
+A frozen desktop launcher is built with PyInstaller. On the machine you
+are targeting:
 
 ```bash
-pip install -r requirements-macos.txt
-python -m scripts.build_macos
+pip install -r requirements-desktop.txt
+python -m scripts.build_desktop
 ```
 
-The bundle lands at `dist/Omniscan3D Trimmer.app`. Unsigned builds are
-blocked by Gatekeeper until you right-click → Open, or
+| OS | Output |
+|---|---|
+| macOS | `dist/Omniscan3D Trimmer.app` |
+| Windows | `dist/Omniscan3D Trimmer/Omniscan3D Trimmer.exe` |
+| Linux | `dist/Omniscan3D Trimmer/Omniscan3D Trimmer` |
+
+Windows and Linux keep the whole folder next to the executable. Unsigned
+macOS builds are blocked by Gatekeeper until you right-click → Open, or
 `xattr -cr dist/Omniscan3D\ Trimmer.app`. Close the launcher window to
 stop the server.
 
-Every push also builds this `.app` on GitHub Actions (`macos-14`,
-Apple Silicon). Download `Omniscan3D-Trimmer-macOS` from the workflow
-run's artifacts.
+Every push builds all three on GitHub Actions. Download the
+`Omniscan3D-Trimmer-macOS`, `-windows`, or `-linux` zip from the
+workflow run's artifacts.
 
 ## Workflow
 
@@ -340,17 +345,16 @@ lists every knob.
 - Sound-velocity refraction correction and full CUBE/uncertainty
   modeling.
 - Honoring the `classification` column or filtering by `channel`.
-- Windows / Linux app bundles (the desktop launcher is macOS-only).
 
 ## Project layout
 
 ```
 point-cloud-trimmer/
   requirements.txt
-  requirements-macos.txt   # runtime deps + PyInstaller (Mac .app build)
+  requirements-desktop.txt # runtime deps + PyInstaller (desktop freeze)
   README.md
   packaging/
-    macos.spec             # PyInstaller spec for Omniscan3D Trimmer.app
+    desktop.spec           # PyInstaller spec (macOS .app, Windows/Linux onedir)
   trimmer/
     __init__.py
     data.py       # pyarrow load, in-memory state, threaded CSV/DEM export + contour runner
@@ -361,15 +365,15 @@ point-cloud-trimmer/
     views.py      # Plotly figure builders (Datashader top-down, hists, scattergl, contour preview)
     app.py        # Dash layout + callbacks (incl. clientside hover marker, contour panel, download endpoint)
     combine.py    # streaming multi-CSV concatenate (header-once)
-    launcher.py   # macOS Tk launcher: pick CSVs, combine, open browser
+    launcher.py   # Tk launcher: pick CSVs, combine, open browser
     assets/
       style.css   # dark-theme overrides for inputs, sliders, tooltips
   scripts/
     __init__.py
     run.py        # CLI entry point (Dash trimmer app)
-    macos.py      # desktop launcher entry point
-    build_macos.py  # freeze dist/Omniscan3D Trimmer.app
+    desktop.py    # desktop launcher entry point
+    build_desktop.py  # freeze the current-OS desktop app
     contours.py   # CLI entry point (headless contour generation)
   .github/workflows/
-    build-desktop.yml  # freeze the Mac .app on push (Windows/Linux next)
+    build-desktop.yml  # freeze Mac / Windows / Linux apps on push
 ```

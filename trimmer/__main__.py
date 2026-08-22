@@ -1,4 +1,4 @@
-"""python -m trimmer  →  macOS launcher (file picker + browser)."""
+"""python -m trimmer  →  desktop launcher (file picker + browser)."""
 
 from __future__ import annotations
 

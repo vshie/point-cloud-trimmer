@@ -1,4 +1,4 @@
-"""macOS desktop launcher for the Omniscan3D trimmer.
+"""Desktop launcher for the Omniscan3D trimmer (macOS, Windows, Linux).
 
 Flow: pick one or more CSVs → concatenate if needed → a button starts the
 Dash server and opens the default browser. Heavy imports (Dash, PyArrow,
@@ -22,7 +22,21 @@ from .combine import CombineError, CombineResult, combine_csvs, sort_csv_paths
 
 APP_NAME = "Omniscan3D Trimmer"
 DEFAULT_PORT = 8050
-CONFIG_DIR = Path.home() / "Library" / "Application Support" / "Omniscan3D Trimmer"
+
+
+def _config_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / APP_NAME
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "omniscan3d-trimmer"
+    return Path.home() / ".config" / "omniscan3d-trimmer"
+
+
+CONFIG_DIR = _config_dir()
 CONFIG_PATH = CONFIG_DIR / "launcher.json"
 
 
@@ -386,7 +400,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(
             f"{APP_NAME}\n\n"
             "Usage:\n"
-            "  python -m scripts.macos [file.csv ...]\n\n"
+            "  python -m scripts.desktop [file.csv ...]\n\n"
             "With no arguments, a file picker opens. Multiple CSVs are combined\n"
             "into one file next to the first selection, then Open in Browser\n"
             "starts the trimmer."
