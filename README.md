@@ -1,86 +1,56 @@
 # Point Cloud Trimmer
 
-An interactive Plotly Dash app for cleaning Omniscan3D point-cloud CSVs.
-Loads a 15-column CSV, auto-prunes positive depths and gross outliers,
-then lets you refine the trim interactively by drawing a compass-heading
-cross-section on a top-down map, inspecting depth and power histograms,
-and lasso-rejecting fliers. Exports a trimmed CSV with the original 15
-columns preserved, or a gridded depth surface ready for **QGIS** contour
-extraction (GeoTIFF / Esri ASCII Grid) and **Google Earth** viewing (KMZ).
+An interactive Plotly Dash app for cleaning Omniscan3D point-cloud CSVs
+on **macOS, Windows, and Linux**. Loads a 15-column CSV, auto-prunes
+positive depths and gross outliers, then lets you refine the trim by
+drawing a compass-heading cross-section on a top-down map, inspecting
+depth and power histograms, and lasso-rejecting fliers.
+
+When the keep-mask is right, export a trimmed CSV (original 15 columns
+preserved) and generate **contour maps from those filtered points** —
+a QGIS-ready GeoPackage and/or a labelled GeoTIFF overlay. A separate
+**Export DEM** path writes a gridded depth surface for GIS (GeoTIFF /
+Esri ASCII Grid) or Google Earth (KMZ).
 
 ![Point Cloud Trimmer in use: a 24.5M-point CSV with auto-filters applied, a 139.5° heading line drawn across the seabed, and the corresponding cross-section in the right pane.](docs/screenshot.png)
 
-The app is designed for the ~11M-point++ files the Omniscan3D produces
-today and is validated up to ~140M points. Memory is bounded and does
-not scale with the CSV's full row width because the source table is
-never held in RAM — only five compact math/filter arrays are.
+The app is built for the multi-million-point CSVs Omniscan3D surveys
+produce (typically ~11M points per pass). Combined multi-pass files
+are **validated up to ~140M points**. Memory is bounded and does not
+scale with the CSV's full row width: the source table is never held in
+RAM — only five compact math/filter arrays are.
 
 ## Install
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+No Python install is required. Download the latest build for your OS from
+**[Releases](https://github.com/vshie/point-cloud-trimmer/releases/latest)**:
 
-Python 3.11 or newer is required.
+| OS | Asset | What to run |
+|---|---|---|
+| **macOS** (Apple Silicon) | `Omniscan3D-Trimmer-macOS-arm64.zip` | Unzip, then open `Omniscan3D Trimmer.app` |
+| **Windows** (x64) | `Omniscan3D-Trimmer-windows-amd64.zip` | Unzip, then run `Omniscan3D Trimmer.exe` inside that folder |
+| **Linux** (x86_64) | `Omniscan3D-Trimmer-linux-x86_64.zip` | Unzip, then run `Omniscan3D Trimmer` inside that folder |
 
-## Run
+On **Windows and Linux, keep the whole unzipped folder**. The executable
+needs the libraries beside it; copying only the `.exe` / binary out will
+fail.
 
-CLI (one CSV already on disk):
-
-```bash
-python -m scripts.run /path/to/2026-05-09-23-43.csv
-```
-
-Then open <http://127.0.0.1:8050> in a browser. Options:
-
-- `--port 8060` — serve on a different port
-- `--host 0.0.0.0` — bind to all interfaces
-- `--debug` — Dash debug mode
-
-macOS / Windows / Linux launcher (file picker, optional combine, then a
-button that opens the browser):
-
-```bash
-python -m scripts.desktop
-```
-
-On open it asks for one or more CSVs. Several files are concatenated in
-filename order into `<first>_to_<last>_combined.csv` next to the first
-selection (same streaming join used for multi-pass surveys). One file is
-used as-is. **Open in Browser** then starts the local Dash server and
-opens the trimmer.
-
-## Desktop app
-
-A frozen desktop launcher is built with PyInstaller. On the machine you
-are targeting:
-
-```bash
-pip install -r requirements-desktop.txt
-python -m scripts.build_desktop
-```
-
-| OS | Output |
+| OS | First launch |
 |---|---|
-| macOS | `dist/Omniscan3D Trimmer.app` |
-| Windows | `dist/Omniscan3D Trimmer/Omniscan3D Trimmer.exe` |
-| Linux | `dist/Omniscan3D Trimmer/Omniscan3D Trimmer` |
+| **macOS** | Unsigned. Right-click the `.app` → **Open**, or run `xattr -cr "Omniscan3D Trimmer.app"`. |
+| **Windows** | SmartScreen may warn; **More info → Run anyway**. |
+| **Linux** | `chmod +x "Omniscan3D Trimmer"` if needed. Needs a graphical session. |
 
-Windows and Linux keep the whole folder next to the executable. Unsigned
-macOS builds are blocked by Gatekeeper until you right-click → Open, or
-`xattr -cr dist/Omniscan3D\ Trimmer.app`. Close the launcher window to
-stop the server.
-
-Every push builds all three on GitHub Actions. Download the
-`Omniscan3D-Trimmer-macOS`, `-windows`, or `-linux` zip from the
-workflow run's artifacts.
+On open, choose one or more Omniscan3D CSV files. Several files are
+combined in filename order into `<first>_to_<last>_combined.csv` next
+to the first file. One file is used as-is. **Open in Browser** starts
+the trimmer at `http://127.0.0.1:8050` (or the next free port). Close
+the launcher window to stop the server.
 
 ## Workflow
 
-1. **Launch.** The CSV is loaded with PyArrow, reading only the five
-   columns the app needs (`easting (local m)`, `northing (local m)`,
+1. **Launch.** Pick one or more Omniscan3D CSVs. The app reads only the
+   five columns it needs (`easting (local m)`, `northing (local m)`,
    `altitude (m)`, `power (dB)`, `ping number`). Positive depths are
    dropped automatically; everything else is kept.
 2. **Auto-filters.** In the top bar, tick any of:
@@ -104,8 +74,7 @@ workflow run's artifacts.
    - **Cross-section** tab shows depth vs along-track for the corridor,
      colored by across-track distance (red/blue diverging from the
      heading line). Hover any point and a magenta "X" lights up on the
-     top-down map at the corresponding geographic location, so you can
-     orient yourself.
+     top-down map at the corresponding geographic location.
    - **Depth distribution** tab has a histogram of the kept depths;
      toggle "histogram of corridor only" to switch between global and
      in-corridor views. Multimodal returns (water surface, seabed,
@@ -123,82 +92,154 @@ workflow run's artifacts.
      **Exclude lasso selection** (or **Keep only lasso selection** to
      keep just the lasso'd subset within the corridor).
 7. **Reject bad pings.** If a swath segment is bad (boat turn, GPS
-   dropout), type the ping numbers or ranges (e.g. `27346,
-   27400-27410`) into the **Reject pings** field and click **Apply
-   ping reject**.
-8. **Iterate.** Draw a different heading and repeat — filters
-   accumulate. Use **Undo** to step back through the last ten actions;
+   dropout), type ping numbers or ranges (e.g. `27346, 27400-27410`)
+   into **Reject pings** and click **Apply ping reject**. Isolated
+   fliers far from the survey (for example a blob near local 0,0 that
+   stretches the map) are usually a few pings — hover them in the
+   cross-section, then reject those ping numbers, or use finishing
+   **kNN SOR** for a handful of spatial strays.
+8. **Finishing filters (optional).** After the mask looks right, tick
+   **Power-weighted grid median** and/or **kNN SOR** and click **Apply
+   finishing filters**. These are slow on large files; kNN SOR in
+   particular is a last pass for isolated fliers, not a substitute for
+   grid MAD.
+9. **Iterate.** Draw a different heading and repeat — filters
+   accumulate. **Undo** steps back through the last ten actions;
    **Reset** returns to the initial post-load mask (positives only
    dropped).
-9. **Export.** Two kinds of output, both streamed on a background thread
-   with a live status line (percent complete, rows scanned, elapsed,
-   ETA):
-   - **Export trimmed CSV** — streams the original CSV chunk-by-chunk
-     through PyArrow and writes `<stem>_trimmed.csv` alongside the
-     source file, with the original 15 columns and row order preserved
-     verbatim.
-   - **Export DEM** — bins the kept points onto a regular grid and
-     writes a depth surface for GIS tools. See
-     [Exporting for GIS](#exporting-for-gis-qgis-contours--google-earth)
-     below.
+10. **Export the trimmed CSV.** **Export trimmed CSV** streams the
+    original file chunk-by-chunk and writes `<stem>_trimmed.csv`
+    alongside it, original 15 columns and row order preserved. A live
+    status line shows percent complete, rows scanned, elapsed time, and
+    an ETA.
+11. **Generate contours from the filtered points.** After that export
+    (or when you open a `*_trimmed.csv`), the **Contour map** panel
+    appears at the bottom of the page. See the next section — do this
+    *after* filtering, not on the raw cloud.
 
-## Exporting for GIS (QGIS contours & Google Earth)
+## Contour maps (after filtering)
 
-The **Export DEM** button (top bar) turns the *kept* points into a
-gridded depth surface. It uses the true projected coordinates in the
-CSV (`easting (UTM m)` / `northing (UTM m)`), which are consistent
-across runs, and auto-detects the CRS from the `coordinate projection`
-column (e.g. `UTM zone 5N` → EPSG:32605). Pick three things, then click
-**Export DEM**:
+Contours are traced from the **current keep-mask**, not from the unfiltered
+CSV. That is the point: filter first, contour second.
 
-- **DEM cell (m)** — grid resolution. Smaller = finer but more empty
-  (NoData) cells where coverage is sparse. Match this to your point
-  spacing; for swath data, 0.5–1.0 m is usually a good start.
-- **Aggregation** — the per-cell depth value: `mean` (smoothest),
-  `min` (deepest point in the cell), or `max` (shoalest).
-- **Format** — `GeoTIFF (.tif)`, `ASCII grid (.asc)`, or
-  `KMZ (Google Earth)`.
+The **Contour map** panel shows when:
 
-The output is written next to the source CSV as
-`<stem>_dem_<agg>_<cell>m.<ext>`. The status line and filename always
-echo the exact parameters used.
+- you just finished **Export trimmed CSV** in this session, or
+- the loaded file is already a `*_trimmed.csv` (or a sibling
+  `_trimmed.csv` exists next to it).
 
-### QGIS — extract contour lines
+### In the UI
 
-Use **GeoTIFF** (recommended: compressed, tiled, with embedded CRS and
-internal overviews so large grids render fast) or **ASCII grid** (plain
-text `.asc` plus a `.prj` sidecar — keep the two together).
+1. Finish trimming (auto-filters, corridor lasso, ping reject,
+   finishing filters as needed).
+2. **Export trimmed CSV** so the mask is saved on disk.
+3. Open the **Contour map** disclosure at the bottom of the page.
+4. Set minor/major intervals (defaults 0.5 m / 2.0 m; major must be an
+   integer multiple of minor). Leave **label as positive depth** on so
+   labels read like a chart (e.g. `12.0` for −12 m altitude).
+5. Click **Build contours**. The preview (right side of the panel)
+   shows the DEM and polylines. Tweak mesh / boundary / cleanup if the
+   footprint or lines look wrong, then build again.
+6. Tick **GeoPackage**, **GeoTIFF**, and optionally **include DEM
+   sidecar**, then **Write output**. Files land next to the CSV.
 
-1. Drag the `.tif` (or `.asc`) onto the QGIS canvas. It georeferences
-   itself; the GeoTIFF needs no sidecar.
-2. *(Optional, for nicer contours)* Coverage between swath tracks is
-   often sparse, so fill small gaps first:
-   **Raster → Analysis → Fill nodata…** (search distance of a few
-   cells), and optionally **Raster → Analysis → Smooth**.
-3. **Raster → Extraction → Contour…**, choose the DEM, set an interval
-   (e.g. `0.5` or `1.0` m) and an attribute name (e.g. `ELEV`), and
-   **Run**. The result is contour polylines tagged with depth.
-4. Style/label via the layer's **Symbology** / **Labels** tabs.
+| Output | What you get |
+|---|---|
+| **GeoPackage (`_contours.gpkg`)** | Vector layers `contours_minor`, `contours_major` (`LineString`: `elev`, `depth`, `label`, `interval`, `kind`) and `survey_boundary` (`Polygon`). Embedded QML (`useAsDefault=1`) so QGIS shows majors thicker + labelled, minors thin, boundary dashed. Drag-and-drop onto QGIS; stays crisp at any zoom. |
+| **GeoTIFF (`_contours.tif`)** | Transparent RGBA raster of the lines with rotated along-line major labels (halo’d). GeoTIFF tags (`ModelPixelScale`, `ModelTiepoint`, `GeoKeyDirectory`). Drops on a basemap with no styling. Line width and type size are baked in at the chosen resolution. |
+| **DEM sidecar (`_dem.asc` + `.prj`)** | Optional ASCII grid of the surface used for tracing, for import as a raster in QGIS. |
 
-Depths are negative (below datum); empty cells use NoData `-9999`,
-which QGIS reads automatically and renders transparent.
+### Pipeline
 
-### Google Earth — view a colorized surface
+1. Stream the two UTM columns from the source CSV (~10 s for a 4 GB
+   file). Cached across builds in the session.
+2. Grid **kept** points via a single `np.lexsort((depth, cell_id))`;
+   each cell's aggregate (median / mean / percentile) is vectorised on
+   the sorted runs.
+3. Auto-detect the surveyed XY footprint: min-points occupancy →
+   morphological closing to bridge gaps → optional fill_holes →
+   connected-component labelling → drop regions below a minimum area.
+   The grid is then cropped to that footprint so a few origin/GPS
+   strays cannot blow out the canvas.
+4. Fill small NaN gaps by nearest-neighbour (capped by `max_fill_m`)
+   and apply a NaN-aware Gaussian smooth.
+5. Trace contours with `contourpy` on the coverage-masked grid; RDP
+   simplify and drop polylines shorter than `min_length_m`.
+6. Write the selected format(s).
 
-Use the **KMZ** format. Unlike the GeoTIFF/asc (raw float data, which
-Google Earth cannot render), the KMZ bakes a **viridis depth gradient**
-into a transparent PNG (dark = deep, bright = shallow), reprojects it to
-WGS84, and wraps it as a `<GroundOverlay>`.
+### Parameters (UI and CLI)
 
-1. Export with format **KMZ (Google Earth)**.
-2. Double-click the `.kmz` (Google Earth Pro) or import it in Google
-   Earth Web. It overlays in place, colored by depth.
+- **Contour intervals**: `minor` (m, default 0.5), `major` (m, default
+  2.0). Majors are the labelled ones.
+- **Mesh**: `cell` (m, default 0.5), `agg` (median/mean/percentile,
+  default median), `percentile`, `min pts/cell` (default 3),
+  `smooth sigma` (m, default 1.0), `max fill distance` (m, default 1.5).
+- **Boundary**: `gap bridge` (m, default 1.0), `min region area`
+  (m², default 25), `fill interior holes` (default on).
+- **Cleanup**: `simplify tolerance` (m, default 0.15), `min contour
+  length` (m, default 5.0).
+- **GeoTIFF only**: `resolution` (m/px, default 0.10), `minor width`
+  (px, default 1.0), `major width` (px, default 2.0), `label size`
+  (px, default 16), `label spacing` (m, default 40).
+- **Labels**: `label as positive depth` (default on).
 
-The color scale is auto-fit to the 2nd–98th percentile of depths (so a
-few outliers don't wash it out); the exact range is noted in the
-overlay's description. Google Earth shows the colored *surface*, not
-contour lines — to get contour lines there, generate them in QGIS (see
-above) and export those vectors to KML.
+### Headless CLI
+
+Same pipeline without the browser, if you have a source checkout.
+Run it against a **trimmed** CSV:
+
+```bash
+python -m scripts.contours /path/to/2026-05-09-23-43_trimmed.csv \
+    --minor 0.5 --major 2.0 --cell 0.5 \
+    --format both --include-dem
+```
+
+Outputs next to the input:
+`<stem>_contours.gpkg`, `<stem>_contours.tif`, and (with
+`--include-dem`) `<stem>_dem.asc`. `python -m scripts.contours --help`
+lists every knob.
+
+## Export DEM (GIS surface / Google Earth)
+
+**Export DEM** (top bar) is a different product from the Contour map
+panel. It bins the *kept* points onto a regular grid using
+`easting (UTM m)` / `northing (UTM m)` and the CSV's
+`coordinate projection` (e.g. `UTM zone 5N` → EPSG:32605). Use it when
+you want a **depth raster** (or a Google Earth overlay), not
+ready-made contour vectors.
+
+Pick **DEM cell (m)**, **aggregation** (`mean` / `min` / `max`), and
+**format**, then **Export DEM**. Output is
+`<stem>_dem_<agg>_<cell>m.<ext>` next to the source CSV.
+
+### QGIS — extract your own contour lines from the raster
+
+Use **GeoTIFF** (recommended: compressed, tiled, CRS and overviews
+embedded) or **ASCII grid** (`.asc` + `.prj` — keep them together).
+
+1. Drag the `.tif` (or `.asc`) onto the QGIS canvas.
+2. *(Optional)* Fill swath gaps: **Raster → Analysis → Fill nodata…**,
+   optionally **Raster → Analysis → Smooth**.
+3. **Raster → Extraction → Contour…**, set an interval (e.g. 0.5 or
+   1.0 m) and an attribute name (e.g. `ELEV`).
+4. Style/label via **Symbology** / **Labels**.
+
+Depths are negative (below datum); empty cells are NoData `-9999`.
+
+For labelled, styled contours without this QGIS extraction step, use
+the **Contour map** panel above instead.
+
+### Google Earth — colorized surface
+
+**KMZ (Google Earth)** bakes a viridis depth gradient into a
+transparent PNG (dark = deep, bright = shallow), reprojects to WGS84,
+and wraps it as a `<GroundOverlay>`. Double-click the `.kmz` in Google
+Earth Pro or import it in Google Earth Web.
+
+The color scale uses the 2nd–98th percentile of depths. Google Earth
+shows the colored *surface*, not contour lines. For contours in Earth,
+generate them with the Contour map panel or QGIS and export those
+vectors to KML.
 
 ## Common multi-beam cleaning approaches
 
@@ -213,6 +254,7 @@ subset-editor pattern (CARIS HIPS, QPS Qimera, MB-System `mbedit`):
   heading
 - **Amplitude-based rejection** → power threshold
 - **Ping rejection** → ping-reject text input
+- **Isolated flier removal** → kNN SOR finishing pass
 
 ## Memory footprint
 
@@ -223,9 +265,10 @@ nothing else grows with N.
 |---:|---:|---:|
 | 11M | ~240 MB | ~5–8 s |
 | 55M | ~1.15 GB | ~20–30 s |
+| 140M | ~2.9 GB | ~1 min |
 
-Export is streaming and peaks at one record batch (~300–400 MB),
-independent of file size.
+Export and contour UTM streaming peak at one record batch
+(~300–400 MB), independent of file size.
 
 ## Architecture
 
@@ -243,7 +286,7 @@ flowchart LR
     Mask --> Corridor
     Corridor --> XSec[Cross-section scattergl]
     XSec -- "lasso / hover" --> Mask
-    Filters[Auto-filters / depth / power / ping] --> Mask
+    Filters[Auto-filters / depth / power / ping / finishing] --> Mask
     Mask --> Export["streaming export (background thread)"]
     Export --> OutCSV[(trimmed CSV)]
     Mask --> DEM["streaming grid (UTM east/north + depth)"]
@@ -256,91 +299,13 @@ flowchart LR
     ContourGen --> GTIFF[(".tif transparent overlay")]
 ```
 
-## Contour map generation
-
-A **Contour map** panel sits at the bottom of the page and appears
-automatically once you have a trimmed CSV — either because you loaded a
-`_trimmed.csv` file directly, or because the current session's export
-just finished. It grids the current keep-mask against the CSV's UTM
-easting/northing columns and traces contour lines that you can drop
-into QGIS by drag-and-drop.
-
-Two output formats are available, and you can pick either or both:
-
-- **GeoPackage (`_contours.gpkg`)** — one file with three vector layers:
-  `contours_minor`, `contours_major` (both `LineString`, with `elev`,
-  `depth`, `label`, `interval`, `kind` fields), and `survey_boundary`
-  (`Polygon`, the auto-detected coverage footprint). A `layer_styles`
-  table with `useAsDefault=1` embeds a QML for each layer so QGIS shows
-  majors thicker + labelled, minors thin, and the boundary as a dashed
-  outline without any manual styling. Stays crisp at any zoom because
-  QGIS re-renders the vectors.
-- **GeoTIFF (`_contours.tif`)** — a transparent-background RGBA raster
-  of just the contour lines with rotated along-line major labels
-  (halo'd for readability), georeferenced with explicit GeoTIFF tags
-  (`ModelPixelScale`, `ModelTiepoint`, `GeoKeyDirectory`). Drops onto
-  any basemap as a finished overlay with zero styling dependency. Line
-  widths and label sizes bake in at the chosen resolution, so zoom
-  scales them like an image rather than re-rendering.
-
-An optional **DEM sidecar** (`_dem.asc` + `.prj`) can be emitted for
-the underlying gridded surface, importable as a raster in QGIS.
-
-### Pipeline
-
-1. Stream the two UTM columns from the source CSV (~10 s for a 4 GB
-   file). Cached across builds.
-2. Grid the kept points via a single `np.lexsort((depth, cell_id))`;
-   each cell's aggregate (median / mean / percentile) is vectorised on
-   the sorted runs.
-3. Auto-detect the surveyed XY footprint: min-points occupancy →
-   morphological closing to bridge gaps → optional fill_holes →
-   connected-component labelling → drop regions below a minimum area.
-4. Fill small NaN gaps by nearest-neighbour (capped by `max_fill_m`)
-   and apply a NaN-aware Gaussian smooth.
-5. Trace contours with `contourpy` on the coverage-masked grid; RDP
-   simplify and drop polylines shorter than `min_length_m`.
-6. Write the selected output format(s).
-
-### Parameters (both UI and CLI)
-
-- **Contour intervals**: `minor` (m, default 0.5), `major` (m, default
-  2.0). Major must be an integer multiple of minor. Majors are the
-  labelled ones.
-- **Mesh**: `cell` (m, default 0.5), `agg` (median/mean/percentile,
-  default median), `percentile`, `min pts/cell` (default 3),
-  `smooth sigma` (m, default 1.0), `max fill distance` (m, default 1.5).
-- **Boundary**: `gap bridge` (m, default 1.0), `min region area`
-  (m^2, default 25), `fill interior holes` (default on).
-- **Cleanup**: `simplify tolerance` (m, default 0.15), `min contour
-  length` (m, default 5.0).
-- **GeoTIFF only**: `resolution` (m/px, default 0.10), `minor width`
-  (px, default 1.0), `major width` (px, default 2.0), `label size`
-  (px, default 16), `label spacing` (m, default 40).
-- **Labels**: `label as positive depth` (default on) writes labels as
-  positive numbers (e.g. `12.0` for -12 m altitude) so contour maps
-  read the way sailors expect.
-
-### CLI
-
-```bash
-python -m scripts.contours /path/to/2026-05-09-23-43_trimmed.csv \
-    --minor 0.5 --major 2.0 --cell 0.5 \
-    --format both --include-dem
-```
-
-Outputs land next to the input CSV as
-`<stem>_contours.gpkg`, `<stem>_contours.tif`, and (with
-`--include-dem`) `<stem>_dem.asc`. `python -m scripts.contours --help`
-lists every knob.
-
 ## Out of scope
 
 - Reprojection for the interactive view (it uses the CSV's planar local
-  meters). The DEM/KMZ export does read the CSV's UTM columns and, for
-  KMZ, warps to WGS84 — but the app does no datum/projection
-  transforms of its own beyond that.
-- 3D point-cloud visualization (this tool is 2D map + cross-section).
+  meters). DEM/KMZ/contour writers read the UTM columns and, for KMZ,
+  warp to WGS84 — the app does no other datum transforms.
+- 3D point-cloud visualization (this tool is 2D map + cross-section,
+  plus an optional 3D transect of the corridor).
 - Saving/loading filter recipes.
 - Sound-velocity refraction correction and full CUBE/uncertainty
   modeling.
@@ -351,7 +316,7 @@ lists every knob.
 ```
 point-cloud-trimmer/
   requirements.txt
-  requirements-desktop.txt # runtime deps + PyInstaller (desktop freeze)
+  requirements-desktop.txt # runtime deps + PyInstaller
   README.md
   packaging/
     desktop.spec           # PyInstaller spec (macOS .app, Windows/Linux onedir)
@@ -359,21 +324,20 @@ point-cloud-trimmer/
     __init__.py
     data.py       # pyarrow load, in-memory state, threaded CSV/DEM export + contour runner
     dem.py        # gridding + GeoTIFF / Esri ASCII Grid / KMZ writers
-    filters.py    # pure keep-mask transforms (9 filters + ping spec parser)
+    filters.py    # keep-mask transforms (auto-filters, ping spec, finishing)
     geom.py       # compass heading, along/across, corridor
-    contours.py   # DEM gridding, boundary detection, contour tracing, GeoPackage + GeoTIFF writers
-    views.py      # Plotly figure builders (Datashader top-down, hists, scattergl, contour preview)
-    app.py        # Dash layout + callbacks (incl. clientside hover marker, contour panel, download endpoint)
-    combine.py    # streaming multi-CSV concatenate (header-once)
+    contours.py   # DEM gridding, boundary, contour tracing, GeoPackage + GeoTIFF
+    views.py      # Plotly figures (Datashader map, hists, scattergl, contour preview)
+    app.py        # Dash layout + callbacks
+    combine.py    # streaming multi-CSV concatenate
     launcher.py   # Tk launcher: pick CSVs, combine, open browser
     assets/
-      style.css   # dark-theme overrides for inputs, sliders, tooltips
+      style.css
   scripts/
-    __init__.py
-    run.py        # CLI entry point (Dash trimmer app)
-    desktop.py    # desktop launcher entry point
-    build_desktop.py  # freeze the current-OS desktop app
-    contours.py   # CLI entry point (headless contour generation)
+    run.py           # CLI: Dash trimmer
+    desktop.py       # desktop launcher
+    build_desktop.py # freeze current-OS app
+    contours.py      # CLI: headless contours from a trimmed CSV
   .github/workflows/
-    build-desktop.yml  # freeze Mac / Windows / Linux apps on push
+    build-desktop.yml  # Mac / Windows / Linux freeze on push
 ```
