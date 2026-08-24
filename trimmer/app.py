@@ -331,6 +331,22 @@ def build_layout(ds: data_module.Dataset) -> html.Div:
                             ),
                         ],
                     ),
+                    html.Span(
+                        style=_TIP_GROUP,
+                        title=(
+                            "Drop a disconnected blob of points near local (0, 0). "
+                            "GPS/nav dropouts often land there and stretch the map. "
+                            "Only runs if the rest of the survey is clearly hundreds "
+                            "of metres away; a survey that actually includes the "
+                            "origin is left alone. Undoable; does not rewrite the CSV "
+                            "until you export."
+                        ),
+                        children=html.Button(
+                            "Drop origin XY outliers",
+                            id="btn-drop-origin-xy",
+                            n_clicks=0,
+                        ),
+                    ),
                 ],
             ),
             # Finishing-filter row ---------------------------------------
@@ -1313,6 +1329,25 @@ def register_callbacks(app: Dash) -> None:
             applied.append(f"grid MAD cell={float(cell or 1.0):g} k={float(k or 4.0):g}")
         removed, kept = _apply_and_replace(m)
         return (version or 0) + 1, _status(f"auto-filters [{', '.join(applied)}]", removed, kept)
+
+    @app.callback(
+        Output("mask-version", "data", allow_duplicate=True),
+        Output("last-action", "children", allow_duplicate=True),
+        Input("btn-drop-origin-xy", "n_clicks"),
+        State("mask-version", "data"),
+        prevent_initial_call=True,
+    )
+    def _drop_origin_xy(_n, version):
+        ds = data_module.get()
+        m = F.drop_origin_xy_outliers(ds.east, ds.north)
+        would_drop = int((ds.keep_mask & ~m).sum())
+        if would_drop == 0:
+            return no_update, (
+                "origin XY: no disconnected blob near (0, 0) "
+                "(survey reaches the origin, or none of the kept points are there)"
+            )
+        removed, kept = _apply_and_replace(m)
+        return (version or 0) + 1, _status("origin XY outliers", removed, kept)
 
     @app.callback(
         Output("mask-version", "data", allow_duplicate=True),

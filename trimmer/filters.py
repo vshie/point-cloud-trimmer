@@ -115,6 +115,36 @@ def grid_mad_clip(
     return out & finite
 
 
+def drop_origin_xy_outliers(
+    east: np.ndarray,
+    north: np.ndarray,
+    origin_r: float = 100.0,
+    min_main_r: float = 500.0,
+) -> np.ndarray:
+    """Drop a disconnected blob near local (0, 0).
+
+    Omniscan3D GPS/nav dropouts often pile up at the local origin while the
+    real survey sits kilometres away, which blows out the top-down map.
+    Points with hypot(east, north) < `origin_r` are dropped only when the
+    rest of the cloud is clearly separated (1st percentile of r >=
+    `min_main_r`). If the survey actually includes the origin, the returned
+    mask is all-True so nothing is stripped.
+    """
+    r = np.hypot(
+        east.astype(np.float64, copy=False),
+        north.astype(np.float64, copy=False),
+    )
+    finite = np.isfinite(r)
+    out = np.ones(east.shape, dtype=bool)
+    if int(finite.sum()) < 1000:
+        return out
+    p1 = float(np.percentile(r[finite], 1.0))
+    if p1 < min_main_r:
+        return out
+    out[finite & (r < origin_r)] = False
+    return out
+
+
 def depth_range(depth: np.ndarray, zmin: float, zmax: float) -> np.ndarray:
     """Keep depths in [zmin, zmax]."""
     return np.isfinite(depth) & (depth >= zmin) & (depth <= zmax)

@@ -96,8 +96,9 @@ the launcher window to stop the server.
    into **Reject pings** and click **Apply ping reject**. Isolated
    fliers far from the survey (for example a blob near local 0,0 that
    stretches the map) are usually a few pings — hover them in the
-   cross-section, then reject those ping numbers, or use finishing
-   **kNN SOR** for a handful of spatial strays.
+   cross-section, then reject those ping numbers. Or click **Drop
+   origin XY outliers** to automatically remove a disconnected blob
+   near (0, 0) when the rest of the survey is kilometres away.
 8. **Finishing filters (optional).** After the mask looks right, tick
    **Power-weighted grid median** and/or **kNN SOR** and click **Apply
    finishing filters**. These are slow on large files; kNN SOR in
