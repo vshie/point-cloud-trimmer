@@ -2410,6 +2410,12 @@ def _corr_summary(result: dict) -> html.Table | str:
         if has_bin:
             if s.bin_status == "used":
                 cells += [f"{s.bin_corr:.2f}", f"{s.bin_lag:+.1f} s", f"{100 * s.sonar_weight:.0f}%"]
+            elif s.bin_status == "bin_only":
+                cells += [
+                    html.Span(f"{s.bin_corr:.2f}: sonar unusable, .BIN only", style=warn),
+                    f"{s.bin_lag:+.1f} s",
+                    "0%",
+                ]
             elif s.bin_status == "low_corr":
                 cells += [html.Span(f"{s.bin_corr:.2f} (not used)", style=warn), "", "100%"]
             else:

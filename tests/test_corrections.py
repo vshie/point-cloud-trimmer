@@ -196,3 +196,29 @@ def test_dem_export_uses_corrected_depth(ds, tmp_path):
     cor = tmp_path / "cor.asc"
     ds._run_dem_export(cor, 2.0, "mean", 32604, "asc", 100_000)
     assert abs((mean_dem(cor) - mean_dem(raw)) - 0.4) < 1e-3
+
+
+def test_bin_covers_recording_where_sonar_fails():
+    """Once the .BIN matches the sonar elsewhere, a broken recording uses the .BIN."""
+    from trimmer.timing import PingGroups
+
+    rng = np.random.default_rng(3)
+    t = np.concatenate([T0 + k * 1000 + np.arange(0, 150, 0.1) for k in range(4)])
+    n = t.size
+    rec = np.repeat(np.arange(4), n // 4).astype(np.int32)
+    g = PingGroups(start=np.arange(n) * 5, length=np.full(n, 5), t=t,
+                   channel=np.zeros(n, np.int16), recording=rec, lat=None, lon=None)
+    truth = -heave_up(t - T0)
+    s = truth + rng.normal(0, 0.05, n)
+    bad = rec == 1
+    s[bad] = 0.8 * np.sin(2 * np.pi * t[bad] / 6.0)      # broken sonar: unrelated metres
+    grid = np.arange(t[0] - 100, t[-1] + 100, 0.1)
+    clean = -heave_up(grid - T0)
+    bh = H.BinHeave(t=grid, imu=clean, gps=clean + rng.normal(0, 0.02, grid.size),
+                    blend=clean, gps_lag_s=0.0, name="x.BIN")
+    heave, stats, _ = H.filter_recordings(g, s, (2.0, 12.0), bin_heave=bh)
+    st = {x.recording: x for x in stats}
+    assert st[1].bin_status == "bin_only" and st[1].status == "ok"
+    inner = np.flatnonzero(bad)[200:-200]
+    assert np.corrcoef(heave[inner], truth[inner])[0, 1] > 0.95
+    assert all(st[r].bin_status == "used" for r in (0, 2, 3))

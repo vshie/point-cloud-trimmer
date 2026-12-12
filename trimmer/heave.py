@@ -66,9 +66,11 @@ OUTLIER_K = 3.0                 # soundings beyond k*MAD of their cell are left 
 OUTLIER_FLOOR_M = 0.15
 BUTTER_ORDER = 2
 MAX_PLAUSIBLE_STD_M = 0.5       # Hs above 2 m: not swell a survey boat works in; data errors
-SESSION_OUTLIER_RATIO = 2.0     # a recording above 2x the session's median Hs is held back
+SESSION_OUTLIER_RATIO = 1.6     # a recording above 1.6x the session's median Hs is held back
 MIN_BIN_COVERAGE = 0.8          # fraction of a recording the .BIN must cover
 MIN_BIN_CORR = 0.3
+BIN_VALIDATED_MIN = 2           # recordings where .BIN and sonar agree before the .BIN is trusted alone
+BIN_VALIDATED_CORR = 0.5
 MAX_LAG_S = 2.0
 TCH_BAND_S = (2.0, 10.0)        # three-cornered-hat band, where sonar, IMU and GPS are all valid
 BLEND_CROSSOVER_HZ = 0.15
@@ -164,11 +166,12 @@ class RecordingStats:
     std: float = 0.0
     hs: float = 0.0
     tp: float = 0.0
-    bin_status: str = ""        # "" | used | no_coverage | low_corr
+    bin_status: str = ""        # "" | used | bin_only | no_coverage | low_corr
     bin_corr: float = float("nan")
     bin_lag: float = float("nan")
     sonar_weight: float = 1.0
     notes: list[str] = field(default_factory=list)
+    series: Optional[RecordingSeries] = field(default=None, repr=False)
 
 
 def _sos(band_s: tuple[float, float], fs: float = FS):
@@ -223,8 +226,48 @@ def filter_recordings(
         for idx in np.split(rec_idx, cuts):
             _filter_piece(groups, s, idx, int(r), band_s, bin_heave, strength, heave, stats, series)
             pieces.append(idx)
+    if bin_heave is not None:
+        _bin_where_sonar_fails(groups, stats, pieces, heave, strength, bin_heave, band_s)
     _hold_back_outliers(stats, pieces, heave, series)
     return heave, stats, series
+
+
+def _bin_where_sonar_fails(groups, stats, pieces, heave, strength, bin_heave, band_s) -> None:
+    """Use the .BIN alone for a recording whose sonar estimate is broken.
+
+    Only when the .BIN has proven itself against the sonar on other
+    recordings of the session (BIN_VALIDATED_MIN recordings, median
+    correlation >= BIN_VALIDATED_CORR); the sonar stays in the mix
+    everywhere it is usable.
+    """
+    used = [st for st in stats if st.bin_status == "used"]
+    if len(used) < BIN_VALIDATED_MIN or np.median([st.bin_corr for st in used]) < BIN_VALIDATED_CORR:
+        return
+    # A bad recording's own best lag is meaningless; use the session's.
+    lag = float(np.median([st.bin_lag for st in used]))
+    for st, idx in zip(stats, pieces):
+        ser = st.series
+        if ser is None or ser.bin is None:
+            continue
+        if st.bin_status != "low_corr" and st.status != "unreliable":
+            continue
+        b = bin_heave.sample("blend", ser.t + lag)
+        ok = np.isfinite(b)
+        if ok.mean() < MIN_BIN_COVERAGE:
+            continue
+        b = bandpass(np.interp(ser.t, ser.t[ok], b[ok]), band_s)
+        ser.bin = b
+        st.bin_lag = lag
+        applied = b * float(strength)
+        st.status = "ok"
+        st.bin_status = "bin_only"
+        st.sonar_weight = 0.0
+        st.notes.append("sonar estimate unusable here; .BIN heave only")
+        st.std = float(np.std(applied))
+        st.hs = 4.0 * st.std
+        st.tp = _peak_period(applied, band_s)
+        ser.applied = applied
+        heave[idx] = np.interp(groups.t[idx], ser.t, applied)
 
 
 def _hold_back_outliers(stats, pieces, heave, series) -> None:
@@ -300,14 +343,16 @@ def _filter_piece(groups, s, idx, r, band_s, bin_heave, strength, heave, stats, 
         st.status = "unreliable"
         st.std = float(np.std(applied))
         st.hs = 4.0 * st.std
-        series.append(RecordingSeries(int(r), grid, raw - np.mean(raw), sonar, np.zeros_like(sonar), b_f))
+        st.series = RecordingSeries(int(r), grid, raw - np.mean(raw), sonar, np.zeros_like(sonar), b_f)
+        series.append(st.series)
         return
     applied = applied * float(strength)
     st.std = float(np.std(applied))
     st.hs = 4.0 * st.std
     st.tp = _peak_period(applied, band_s)
     heave[idx] = np.interp(t, grid, applied)
-    series.append(RecordingSeries(int(r), grid, raw - np.mean(raw), sonar, applied, b_f))
+    st.series = RecordingSeries(int(r), grid, raw - np.mean(raw), sonar, applied, b_f)
+    series.append(st.series)
 
 
 # --- ArduPilot .BIN ---------------------------------------------------------

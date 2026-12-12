@@ -202,7 +202,7 @@ stays put. The trimmer estimates it from the sonar alone:
 
 **Recordings that aren't corrected**
 - shorter than 60 s;
-- with "swell" over 2 m Hs, or more than twice the session's typical Hs.
+- with "swell" over 2 m Hs, or more than 1.6× the session's typical Hs.
   That much offset means position or data errors (e.g. soundings dragged
   onto another line by a GPS dropout), not waves. Clean those
   recordings and **Re-estimate**.
@@ -225,15 +225,22 @@ recording:
 3. The sources are mixed in inverse proportion to their noise.
 
 The table shows the .BIN–sonar correlation, the lag and the sonar's
-weight. A recording where they disagree (r < 0.3), or that the log
-doesn't cover, keeps the sonar estimate. No pymavlink is needed.
+weight. If a recording's sonar estimate is unusable (it disagrees with
+the .BIN, or reads metres of "swell"), that recording uses the .BIN
+alone. This only happens once the .BIN has matched the sonar on at least
+two other recordings (median r ≥ 0.5). Recordings the log doesn't cover
+keep the sonar estimate. No pymavlink is needed.
 
 **Limits**
 - A sonar-only estimate can't tell heave from seabed bumps along a
   single line with no overlap; overlapping lines are what make it work.
 - Expect it to be noisier than a motion sensor. On the 11 Dec 2026 Kona
-  trial (Hs ≈ 0.4 m by IMU), clean recordings read Hs 0.35–0.56 m at
-  4.9–6.4 s.
+  trial:
+  - The autopilot log put Hs at 0.38–0.44 m in every recording.
+  - From the sonar alone, the clean recordings read Hs 0.35–0.56 m and
+    tracked the log's heave at r = 0.53–0.72.
+  - Two recordings had position errors; without the log they were held
+    back, and with it they used the log's heave.
 - Long-period swell (over about 12 s) is better left to a .BIN.
 
 ## Contour maps (after filtering)
