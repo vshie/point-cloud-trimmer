@@ -82,7 +82,9 @@ def load_utm_columns(
 
     reader = pacsv.open_csv(
         str(csv_path),
-        read_options=pacsv.ReadOptions(block_size=64 * 1024 * 1024),
+        # Small blocks read one at a time keep Arrow's read-ahead from
+        # buffering gigabytes of text next to the loaded point arrays.
+        read_options=pacsv.ReadOptions(block_size=16 * 1024 * 1024, use_threads=False),
         convert_options=pacsv.ConvertOptions(
             include_columns=[EASTING_UTM_COL, NORTHING_UTM_COL],
         ),

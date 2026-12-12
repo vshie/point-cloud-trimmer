@@ -676,3 +676,93 @@ def contour_preview_figure(result) -> go.Figure:
         dragmode="pan",
     )
     return fig
+
+
+# --- Corrections tab --------------------------------------------------------
+
+def _nan_join(parts: list[np.ndarray]) -> np.ndarray:
+    """Concatenate pieces with a NaN between them so Plotly breaks the line."""
+    out: list[np.ndarray] = []
+    for p in parts:
+        if out:
+            out.append(np.array([np.nan]))
+        out.append(np.asarray(p, dtype=float))
+    return np.concatenate(out) if out else np.array([])
+
+
+def _utc(t: np.ndarray) -> pd.DatetimeIndex:
+    return pd.to_datetime(t, unit="s", utc=True)
+
+
+def corrections_figure(groups, east: np.ndarray, north: np.ndarray, result: dict) -> go.Figure:
+    """Tide curve and heave traces against UTC time.
+
+    `result` is what `Dataset.apply_corrections` returns. Hovering a heave
+    trace carries `[t, east, north]` as customdata so the top-down map can
+    mark where the boat was.
+    """
+    fig = go.Figure()
+    fig.update_layout(
+        template="plotly_dark",
+        margin=dict(l=50, r=50, t=30, b=40),
+        legend=dict(orientation="h", y=1.08, x=0),
+        hovermode="x unified",
+        xaxis=dict(title="UTC"),
+        yaxis=dict(title="heave (m, + down)", zeroline=True, zerolinecolor="#444"),
+        yaxis2=dict(title="tide (m)", overlaying="y", side="right", showgrid=False),
+    )
+    if groups is None:
+        fig.update_layout(title="Loading ping times...")
+        return fig
+
+    tide = result.get("tide") or {}
+    if tide.get("curve_t") is not None:
+        ct = np.asarray(tide["curve_t"], dtype=float)
+        ch = np.asarray(tide["curve_h"], dtype=float)
+        lo, hi = groups.t_start - 1800, groups.t_end + 1800
+        sel = (ct >= lo) & (ct <= hi)
+        if sel.sum() >= 2:
+            ct, ch = ct[sel], ch[sel]
+        fig.add_trace(go.Scatter(
+            x=_utc(ct), y=ch, yaxis="y2", mode="lines", name=f"tide above {tide.get('datum', 'datum')}",
+            line=dict(color="#4fc3f7", width=2),
+        ))
+        fig.add_vrect(
+            x0=_utc(np.array([groups.t_start]))[0], x1=_utc(np.array([groups.t_end]))[0],
+            fillcolor="#4fc3f7", opacity=0.06, line_width=0,
+        )
+
+    series = result.get("series") or []
+    if series:
+        # Boat position through each recording, for the map hover marker.
+        mid = groups.start + groups.length // 2
+        gx, gy = east[mid], north[mid]
+        cds = []
+        for s in series:
+            gi = np.flatnonzero(groups.recording == s.recording)
+            gi = gi[np.argsort(groups.t[gi], kind="stable")]
+            cds.append(np.stack(
+                [s.t, np.interp(s.t, groups.t[gi], gx[gi]), np.interp(s.t, groups.t[gi], gy[gi])], 1
+            ))
+        cd = np.concatenate([np.vstack([c, np.full((1, 3), np.nan)]) for c in cds])[:-1]
+        x = _utc(_nan_join([s.t for s in series]))
+        fig.add_trace(go.Scattergl(
+            x=x, y=_nan_join([s.raw for s in series]), mode="lines", name="sonar offset (raw)",
+            line=dict(color="#777", width=1), visible="legendonly",
+        ))
+        fig.add_trace(go.Scattergl(
+            x=x, y=_nan_join([s.sonar for s in series]), mode="lines", name="sonar heave",
+            line=dict(color="#ffb74d", width=1),
+        ))
+        if any(s.bin is not None for s in series):
+            fig.add_trace(go.Scattergl(
+                x=x, y=_nan_join([s.bin if s.bin is not None else np.full(s.t.size, np.nan) for s in series]),
+                mode="lines", name=".BIN heave", line=dict(color="#81c784", width=1),
+            ))
+        fig.add_trace(go.Scattergl(
+            x=x, y=_nan_join([s.applied for s in series]), mode="lines", name="applied",
+            line=dict(color="#ff3d77", width=1.5), customdata=cd,
+        ))
+    if not fig.data:
+        fig.update_layout(title="Turn on Tide or Swell to see the corrections")
+    return fig

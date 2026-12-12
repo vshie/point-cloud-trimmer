@@ -7,6 +7,7 @@ in record-batch chunks. See plan: bounded RAM regardless of file size.
 
 from __future__ import annotations
 
+import csv
 import threading
 import time
 from collections import deque
@@ -21,7 +22,12 @@ from . import dem as dem_module
 
 EASTING_COL = "easting (local m)"
 NORTHING_COL = "northing (local m)"
-DEPTH_COL = "altitude (m)"
+# SonarView renamed the altitude column in 1.15.x and added a separate
+# `altitude (m above MSL)` (often empty). The "above surface" value is the
+# same signed, water-surface-relative altitude older exports called
+# `altitude (m)`. Tried in order; the first one present in the header wins.
+DEPTH_COL_CANDIDATES = ("altitude (m)", "altitude (m above surface)")
+DEPTH_COL = DEPTH_COL_CANDIDATES[0]
 POWER_COL = "power (dB)"
 PING_COL = "ping number"
 
@@ -42,6 +48,33 @@ COLUMN_TYPES: dict[str, pa.DataType] = {
 }
 
 HISTORY_MAXLEN = 10
+
+
+def _float_or(value, default):
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def read_header(csv_path: Path) -> list[str]:
+    """Return the column names from the CSV's first line."""
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        return next(csv.reader(f), [])
+
+
+def resolve_depth_col(header: list[str]) -> str:
+    """Pick the altitude column this export uses (see DEPTH_COL_CANDIDATES)."""
+    for name in DEPTH_COL_CANDIDATES:
+        if name in header:
+            return name
+    raise ValueError(
+        "CSV has no altitude column. Expected one of: "
+        + ", ".join(repr(c) for c in DEPTH_COL_CANDIDATES)
+        + ". Found: " + ", ".join(header)
+    )
 
 
 class Dataset:
@@ -90,16 +123,20 @@ class Dataset:
     def __init__(self, csv_path: Path) -> None:
         self.csv_path = Path(csv_path)
         t0 = time.perf_counter()
+        self.header = read_header(self.csv_path)
+        self.depth_col = resolve_depth_col(self.header)
+        col_types = dict(COLUMN_TYPES)
+        col_types[self.depth_col] = col_types.pop(DEPTH_COL)
         table = pacsv.read_csv(
             str(self.csv_path),
             convert_options=pacsv.ConvertOptions(
-                include_columns=list(COLUMN_TYPES),
-                column_types=COLUMN_TYPES,
+                include_columns=list(col_types),
+                column_types=col_types,
             ),
         )
         self.east = table.column(EASTING_COL).to_numpy(zero_copy_only=False)
         self.north = table.column(NORTHING_COL).to_numpy(zero_copy_only=False)
-        self.depth = table.column(DEPTH_COL).to_numpy(zero_copy_only=False)
+        self.depth = table.column(self.depth_col).to_numpy(zero_copy_only=False)
         self.power = table.column(POWER_COL).to_numpy(zero_copy_only=False)
         self.ping = table.column(PING_COL).to_numpy(zero_copy_only=False)
         del table
@@ -124,6 +161,22 @@ class Dataset:
         self.utm_north = None
         self.utm_east_origin = 0.0
         self.utm_north_origin = 0.0
+        # Vertical corrections (Corrections tab). `depth_raw` is the altitude
+        # as recorded; `depth` becomes a separate, corrected array the first
+        # time a correction is applied. See `apply_corrections`.
+        self.depth_raw = self.depth
+        self.ping_groups = None
+        self.heave_raw = None          # per-group sonar offsets (positive down)
+        self.heave_raw_cell = None
+        self.bin_heave = None
+        self.tide_result = None        # TideService.series_for_log result
+        self.group_tide = None         # applied per-group corrections, or None
+        self.group_heave = None
+        self.corrections_info: dict = {}
+        self.corr_lock = threading.Lock()
+        self.corr_state = self._idle_corr_state()
+        self._corr_queue: list[tuple[str, dict]] = []
+        self._apply_lock = threading.Lock()
         self.load_seconds = time.perf_counter() - t0
 
     def _read_first_projection(self) -> Optional[str]:
@@ -184,6 +237,18 @@ class Dataset:
             "error": None,
         }
 
+    @staticmethod
+    def _idle_corr_state() -> dict:
+        return {
+            "phase": "idle",       # idle | running | done | error
+            "job": "",             # timing | tide | heave | bin
+            "stage": "",
+            "progress": 0.0,
+            "elapsed": 0.0,
+            "error": None,
+            "version": 0,          # bumped whenever a job finishes
+        }
+
     def is_exporting(self) -> bool:
         return self.export_state.get("phase") == "running"
 
@@ -192,6 +257,9 @@ class Dataset:
 
     def is_contouring(self) -> bool:
         return self.contour_state.get("phase") == "running"
+
+    def is_correcting(self) -> bool:
+        return self.corr_state.get("phase") == "running"
 
     def push_history(self) -> None:
         """Snapshot the current mask onto the undo stack (packed, ~1 bit/point)."""
@@ -207,7 +275,7 @@ class Dataset:
     def reset(self) -> None:
         """Revert to the initial post-load mask (positives dropped)."""
         self.push_history()
-        self.keep_mask[:] = self.depth < 0
+        self.keep_mask[:] = self.depth_raw < 0
 
     def replace_mask(self, new_mask: np.ndarray) -> None:
         """Replace the keep-mask, snapshotting the previous state for undo."""
@@ -295,6 +363,7 @@ class Dataset:
             # length under us mid-stream.
             keep_mask = np.array(self.keep_mask, copy=True)
             n_expected = int(keep_mask.size)
+            corr = self._correction_snapshot()
 
             # block_size is in bytes; ~256 B per CSV row is a conservative upper
             # bound for this schema so chunk_rows ends up close to the target.
@@ -329,6 +398,10 @@ class Dataset:
                     if sub.any():
                         filtered = batch.filter(pa.array(sub))
                         df_chunk = filtered.to_pandas(types_mapper=None)
+                        if corr is not None:
+                            self._add_correction_columns(
+                                df_chunk, corr, cursor - n, cursor, sub
+                            )
                         df_chunk.to_csv(f, index=False, header=first_batch)
                         kept += filtered.num_rows
                         first_batch = False
@@ -351,15 +424,20 @@ class Dataset:
                 )
 
             tmp_path.replace(out_path)
-            self.export_state.update(
-                {
-                    "phase": "done",
-                    "progress": 1.0,
-                    "rows_processed": n_expected,
-                    "rows_written": kept,
-                    "elapsed": time.perf_counter() - t0,
-                }
-            )
+            done = {
+                "phase": "done",
+                "progress": 1.0,
+                "rows_processed": n_expected,
+                "rows_written": kept,
+                "elapsed": time.perf_counter() - t0,
+            }
+            if corr is not None:
+                done["message"] = (
+                    f"wrote {kept:,} / {n_expected:,} rows to {out_path.name} "
+                    f"in {self._fmt_secs(done['elapsed'])}, with "
+                    f"{', '.join(corr['columns'])} added ({corr['label']})"
+                )
+            self.export_state.update(done)
         except Exception as e:
             try:
                 if tmp_path.exists():
@@ -421,7 +499,7 @@ class Dataset:
         return {
             UTM_EASTING_COL: pa.float64(),
             UTM_NORTHING_COL: pa.float64(),
-            DEPTH_COL: pa.float32(),
+            self.depth_col: pa.float32(),
         }
 
     def _run_dem_export(
@@ -442,6 +520,13 @@ class Dataset:
         try:
             col_types = self._dem_columns()
             include = list(col_types)
+            corr = self._correction_snapshot()
+
+            def z_of(batch, lo, hi, sub):
+                z = batch.column(self.depth_col).to_numpy(zero_copy_only=False)[sub]
+                if corr is not None:
+                    z = z + self._row_offsets(corr, lo, hi)[sub]
+                return z
 
             def _open():
                 return pacsv.open_csv(
@@ -466,7 +551,7 @@ class Dataset:
                 if sub.any():
                     x = batch.column(UTM_EASTING_COL).to_numpy(zero_copy_only=False)[sub]
                     y = batch.column(UTM_NORTHING_COL).to_numpy(zero_copy_only=False)[sub]
-                    z = batch.column(DEPTH_COL).to_numpy(zero_copy_only=False)[sub]
+                    z = z_of(batch, cursor - n, cursor, sub)
                     finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(z)
                     if finite.any():
                         xf, yf = x[finite], y[finite]
@@ -515,7 +600,7 @@ class Dataset:
                 if sub.any():
                     x = batch.column(UTM_EASTING_COL).to_numpy(zero_copy_only=False)[sub]
                     y = batch.column(UTM_NORTHING_COL).to_numpy(zero_copy_only=False)[sub]
-                    z = batch.column(DEPTH_COL).to_numpy(zero_copy_only=False)[sub]
+                    z = z_of(batch, cursor - n, cursor, sub)
                     acc.add(x, y, z)
                 self.export_state.update(
                     {
@@ -971,6 +1056,329 @@ class Dataset:
                     "elapsed": time.perf_counter() - t0,
                 }
             )
+
+
+    # --- Vertical corrections (tide + heave) ------------------------------
+    #
+    # Slow steps (reading ping times, fetching tides, estimating the sonar
+    # heave signal, parsing a .BIN) run once on a worker thread and are
+    # cached here. `apply_corrections` then turns the cached inputs plus the
+    # tab's current settings into per-group offsets and rewrites `depth` in
+    # well under a second, so the controls feel live.
+
+    def start_corrections_job(self, job: str, params: Optional[dict] = None) -> None:
+        """Queue one slow corrections step (timing | tide | heave | bin).
+
+        Steps run one after another on a single worker thread, so the tab can
+        ask for several (e.g. open the tab, then tick Swell) without waiting.
+        """
+        with self.corr_lock:
+            self._corr_queue.append((job, dict(params or {})))
+            if self.is_correcting():
+                return
+            version = int(self.corr_state.get("version", 0))
+            self.corr_state = {
+                **self._idle_corr_state(),
+                "phase": "running",
+                "job": job,
+                "stage": "starting",
+                "version": version,
+            }
+        threading.Thread(
+            target=self._corr_worker, daemon=True, name="omniscan-corrections"
+        ).start()
+
+    def _corr_worker(self) -> None:
+        t0 = time.perf_counter()
+        while True:
+            with self.corr_lock:
+                if not self._corr_queue:
+                    self.corr_state.update(
+                        {
+                            "phase": "done",
+                            "stage": "done",
+                            "progress": 1.0,
+                            "elapsed": time.perf_counter() - t0,
+                            "version": int(self.corr_state.get("version", 0)) + 1,
+                        }
+                    )
+                    return
+                job, params = self._corr_queue.pop(0)
+                self.corr_state.update({"job": job, "stage": "starting", "progress": 0.0})
+            try:
+                self._run_corrections_job(job, params)
+            except Exception as e:  # surfaced in the tab's status line
+                with self.corr_lock:
+                    self._corr_queue.clear()
+                    self.corr_state.update(
+                        {
+                            "phase": "error",
+                            "stage": "error",
+                            "error": str(e) or e.__class__.__name__,
+                            "elapsed": time.perf_counter() - t0,
+                            "version": int(self.corr_state.get("version", 0)) + 1,
+                        }
+                    )
+                return
+
+    def _ensure_timing(self, progress) -> None:
+        from . import timing
+
+        if self.ping_groups is None:
+            self.ping_groups = timing.load_ping_groups(
+                self.csv_path, self.header, self.ping, progress=progress
+            )
+
+    def tide_service(self):
+        from . import tides
+        from .paths import config_dir
+
+        return tides.TideService(str(config_dir() / "tides"))
+
+    def _run_corrections_job(self, job: str, params: dict) -> None:
+        from . import heave as H
+
+        t0 = time.perf_counter()
+
+        def progress(stage: str, frac: float) -> None:
+            self.corr_state.update(
+                {"stage": stage, "progress": float(frac), "elapsed": time.perf_counter() - t0}
+            )
+
+        self._ensure_timing(progress)
+        g = self.ping_groups
+        if job == "tide":
+            if g.lat is None or g.lon is None:
+                raise ValueError("This CSV has no latitude/longitude, so online tides can't be looked up.")
+            progress("fetching tide data", 0.5)
+            self.tide_result = self.tide_service().series_for_log(
+                self.csv_path.name,
+                g.lat,
+                g.lon,
+                g.t_start,
+                g.t_end,
+                prefer_measured=bool(params.get("prefer_measured", True)),
+                max_station_km=float(params.get("max_station_km") or 30.0),
+                refresh=bool(params.get("refresh", False)),
+            )
+        elif job == "heave":
+            def utm_progress(stage: str, frac: float) -> None:
+                progress(stage, 0.2 * frac)
+
+            self._ensure_utm(utm_progress)
+            cell = float(params.get("cell") or 1.0)
+            self.heave_raw = H.ping_offsets(
+                g,
+                self.depth_raw,
+                self.keep_mask.copy(),
+                self.utm_east,
+                self.utm_north,
+                cell=cell,
+                progress=progress,
+            )
+            self.heave_raw_cell = cell
+        elif job == "bin":
+            path = Path(str(params.get("path") or "").strip().strip('"')).expanduser()
+            if not path.is_file():
+                raise ValueError(f"No such file: {path}")
+            self.bin_heave = H.load_bin(path, progress=progress)
+
+    def manual_tide_times(self) -> Optional[tuple[float, float]]:
+        g = self.ping_groups
+        return (g.t_start, g.t_end) if g is not None else None
+
+    def _tide_per_group(self, params: dict) -> tuple[Optional[np.ndarray], dict]:
+        """Water level above the chosen datum at each group's time, plus info."""
+        g = self.ping_groups
+        mode = params.get("tide_mode") or "off"
+        if mode == "online":
+            res = self.tide_result
+            if not res:
+                return None, {"message": "fetching tide data..."}
+            datum = str(params.get("datum") or "lat")
+            offset = (res.get("datums") or {}).get(datum)
+            if offset is None:
+                return None, {
+                    "message": f"The tide station has no {datum.upper()} datum; choose another datum."
+                }
+            times = np.asarray(res["times"], dtype=float)
+            heights = np.asarray(res["heights"], dtype=float)
+            level = np.interp(g.t, times, heights)
+            station = res.get("station") or {}
+            name = station.get("name") if isinstance(station, dict) else station
+            dist = station.get("distance_km") if isinstance(station, dict) else None
+            info = {
+                "mode": "online",
+                "datum": datum.upper(),
+                "provider": res.get("provider"),
+                "station": name,
+                "station_id": station.get("id") if isinstance(station, dict) else None,
+                "distance_km": dist,
+                "product": res.get("product"),
+                "approximate": bool(res.get("approximate")),
+                "warnings": list(res.get("warnings") or []),
+                "attribution": res.get("attribution"),
+                "msl_above_datum": float(offset),
+                "cached": bool(res.get("cached")),
+                "curve_t": times,
+                "curve_h": heights + float(offset),
+            }
+            applied = level + float(offset)
+            info["range"] = (float(applied.min()), float(applied.max()))
+            if times.size and (times[0] > g.t_start or times[-1] < g.t_end):
+                info["warnings"].append("Tide data doesn't cover the whole survey; press Refresh.")
+            return level + float(offset), info
+        if mode == "manual":
+            start = _float_or(params.get("manual_start"), 0.0)
+            end = _float_or(params.get("manual_end"), None)
+            span = g.t_end - g.t_start
+            # As in pingSurvey: the end height is only used past an hour.
+            use_end = end is not None and span > 3600
+            if use_end:
+                tide = start + (end - start) * (g.t - g.t_start) / span
+            else:
+                tide = np.full(g.n, start)
+            warnings = []
+            if span > 3600 and end is None:
+                warnings.append("Survey is longer than an hour; enter the end height too.")
+            info = {
+                "mode": "manual",
+                "datum": "chart datum",
+                "curve_t": np.array([g.t_start, g.t_end]),
+                "curve_h": np.array([start, end if use_end else start]),
+                "range": (float(tide.min()), float(tide.max())) if tide.size else (start, start),
+                "warnings": warnings,
+            }
+            return tide, info
+        return None, {}
+
+    def apply_corrections(self, params: dict) -> dict:
+        """Recompute `depth` from the cached inputs and the tab's settings.
+
+        params: tide_mode (off|online|manual), datum, manual_start, manual_end,
+        swell (bool), band_s (lo, hi), strength (0-1), use_bin (bool).
+        Returns what the tab shows: per-recording stats and plot series.
+        """
+        with self._apply_lock:   # two quick slider moves must not interleave writes to `depth`
+            return self._apply_corrections(params)
+
+    def _apply_corrections(self, params: dict) -> dict:
+        from . import heave as H
+
+        out: dict = {"tide": {}, "heave": {}, "stats": [], "series": []}
+        g = self.ping_groups
+        if g is None:
+            return out
+        tide, tide_info = self._tide_per_group(params)
+        out["tide"] = tide_info
+
+        heave = None
+        if params.get("swell") and self.heave_raw is not None:
+            band = tuple(params.get("band_s") or H.DEFAULT_BAND_S)
+            bin_h = self.bin_heave if params.get("use_bin") else None
+            heave, stats, series = H.filter_recordings(
+                g, self.heave_raw, band, bin_heave=bin_h,
+                strength=float(params.get("strength", 1.0)),
+            )
+            out["stats"], out["series"] = stats, series
+            bin_used = bin_h is not None and any(st.bin_status == "used" for st in stats)
+            out["heave"] = {
+                "band_s": band,
+                "strength": float(params.get("strength", 1.0)),
+                "bin": self.bin_heave.name if bin_used else None,
+                "cell": self.heave_raw_cell,
+            }
+
+        self.group_tide = tide
+        self.group_heave = heave
+        if tide is None and heave is None:
+            if self.depth is not self.depth_raw:
+                self.depth[:] = self.depth_raw
+            self.corrections_info = {}
+            return out
+        offset = np.zeros(g.n)
+        if tide is not None:
+            offset += tide
+        if heave is not None:
+            offset -= heave
+        if self.depth is self.depth_raw:
+            self.depth = self.depth_raw.copy()
+        np.add(self.depth_raw, g.expand(offset), out=self.depth)
+
+        parts = []
+        if tide is not None:
+            if tide_info.get("mode") == "online":
+                parts.append(
+                    f"tide {tide_info.get('provider')} {tide_info.get('station')}, "
+                    f"{tide_info.get('datum')}"
+                )
+            else:
+                parts.append("tide manual")
+        if heave is not None:
+            parts.append("heave " + ("sonar + " + out["heave"]["bin"] if out["heave"].get("bin") else "sonar"))
+        if tide is not None:
+            datum = tide_info.get("datum")
+            alt_col = (
+                f"altitude (m above {datum})" if tide_info.get("mode") == "online"
+                else "altitude (m above chart datum)"
+            )
+        else:
+            alt_col = "altitude (m above surface, heave corrected)"
+        self.corrections_info = {"label": "; ".join(parts), "alt_col": alt_col}
+        # Any contour preview built from the old depths is now stale.
+        self.contour_result = None
+        return out
+
+    def _correction_snapshot(self) -> Optional[dict]:
+        """Copy of the applied corrections for a streaming export, or None."""
+        if self.ping_groups is None or (self.group_tide is None and self.group_heave is None):
+            return None
+        g = self.ping_groups
+        tide = None if self.group_tide is None else self.group_tide.copy()
+        heave = None if self.group_heave is None else self.group_heave.copy()
+        info = dict(self.corrections_info)
+        cols = []
+        if tide is not None:
+            cols.append("tide (m)")
+        if heave is not None:
+            cols.append("heave (m)")
+        cols.append(info.get("alt_col", "altitude (corrected)"))
+        return {
+            "start": g.start,
+            "tide": tide,
+            "heave": heave,
+            "alt_col": info.get("alt_col", "altitude (corrected)"),
+            "label": info.get("label", ""),
+            "columns": cols,
+        }
+
+    @staticmethod
+    def _snapshot_groups(corr: dict, lo: int, hi: int) -> np.ndarray:
+        return np.searchsorted(corr["start"], np.arange(lo, hi), side="right") - 1
+
+    def _row_offsets(self, corr: dict, lo: int, hi: int) -> np.ndarray:
+        """tide - heave for rows [lo, hi)."""
+        gi = self._snapshot_groups(corr, lo, hi)
+        off = np.zeros(hi - lo)
+        if corr["tide"] is not None:
+            off += corr["tide"][gi]
+        if corr["heave"] is not None:
+            off -= corr["heave"][gi]
+        return off
+
+    def _add_correction_columns(self, df, corr: dict, lo: int, hi: int, sub: np.ndarray) -> None:
+        gi = self._snapshot_groups(corr, lo, hi)[sub]
+        off = np.zeros(gi.size)
+        if corr["tide"] is not None:
+            tide = corr["tide"][gi]
+            df["tide (m)"] = np.round(tide, 3)
+            off += tide
+        if corr["heave"] is not None:
+            heave = corr["heave"][gi]
+            df["heave (m)"] = np.round(heave, 3)
+            off -= heave
+        raw = df[self.depth_col].to_numpy(dtype=np.float64, na_value=np.nan)
+        df[corr["alt_col"]] = np.round(raw + off, 3)
 
 
 STATE: Optional[Dataset] = None

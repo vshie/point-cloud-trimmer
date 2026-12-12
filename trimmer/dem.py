@@ -8,8 +8,9 @@ drop it in and run ``Raster > Extraction > Contour`` (``gdal_contour``)
 to pull isolines directly -- no interpolation step and no GDAL/rasterio
 dependency on our side.
 
-The vertical value gridded is ``altitude (m)`` (the same column the app
-trims on), aggregated per cell. UTM easting/northing are used for the
+The vertical value gridded is ``altitude (m)`` (``altitude (m above
+surface)`` in SonarView 1.15+ exports; the same column the app trims on),
+aggregated per cell. UTM easting/northing are used for the
 horizontal grid because, unlike the ``local m`` columns, they share a
 single origin across runs.
 """

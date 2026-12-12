@@ -784,6 +784,7 @@ def build_layout(ds: data_module.Dataset) -> html.Div:
                                     ],
                                 ),
                             ),
+                            _corrections_tab(),
                         ],
                     ),
                 ],
@@ -810,7 +811,228 @@ def build_layout(ds: data_module.Dataset) -> html.Div:
                 ),
             ),
             dcc.Store(id="contour-result-version", data=0),
+            dcc.Store(id="corr-version", data=0),
+            dcc.Store(id="corr-hover-sink"),
         ],
+    )
+
+
+# --- Corrections tab -------------------------------------------------------
+
+_CORR_ROW = {
+    "display": "flex",
+    "gap": "10px",
+    "alignItems": "center",
+    "flexWrap": "wrap",
+    "padding": "4px 10px",
+}
+_CORR_LABEL = {"color": "#9cf", "fontWeight": 600, "minWidth": "48px"}
+_CORR_NOTE = {"color": "#999", "fontSize": "12px"}
+_CORR_INPUT = {"width": "70px"}
+
+
+def _corrections_tab() -> dcc.Tab:
+    """Tide and swell (heave) corrections, applied live to every view."""
+    return dcc.Tab(
+        label="Corrections",
+        value="tab-corr",
+        style={"backgroundColor": "#181818", "color": "#eee"},
+        selected_style={"backgroundColor": "#222", "color": "#fff"},
+        children=html.Div(
+            style={
+                "display": "grid",
+                "gridTemplateRows": "auto auto minmax(220px, 1fr) auto",
+                "height": "100%",
+                "minHeight": "520px",
+                "fontSize": "13px",
+            },
+            children=[
+                # Tide ------------------------------------------------------
+                html.Div(
+                    style={"borderBottom": "1px solid #333", "paddingBottom": "4px"},
+                    children=[
+                        html.Div(
+                            style=_CORR_ROW,
+                            children=[
+                                html.Span("Tide", style=_CORR_LABEL),
+                                dcc.RadioItems(
+                                    id="corr-tide-mode",
+                                    options=[
+                                        {"label": " off", "value": "off"},
+                                        {"label": " online (NOAA / WorldTides)", "value": "online"},
+                                        {"label": " manual (tide table)", "value": "manual"},
+                                    ],
+                                    value="off",
+                                    inline=True,
+                                    inputStyle={"marginLeft": "8px"},
+                                ),
+                                html.Span(
+                                    style=_TIP_GROUP,
+                                    title=(
+                                        "Depths are reduced to this datum: corrected altitude = "
+                                        "altitude + water level above MSL + height of MSL above the datum."
+                                    ),
+                                    children=[
+                                        html.Span("datum"),
+                                        dcc.RadioItems(
+                                            id="corr-datum",
+                                            options=[
+                                                {"label": " LAT", "value": "lat"},
+                                                {"label": " MLLW", "value": "mllw"},
+                                                {"label": " MSL", "value": "msl"},
+                                            ],
+                                            value="lat",
+                                            inline=True,
+                                            inputStyle={"marginLeft": "6px"},
+                                        ),
+                                    ],
+                                ),
+                                html.Span(
+                                    style=_TIP_GROUP,
+                                    title="Use the nearest NOAA station within this distance; otherwise WorldTides.",
+                                    children=[
+                                        html.Span("station within"),
+                                        dcc.Input(
+                                            id="corr-station-km", type="number", value=30, min=1,
+                                            step=1, debounce=True, style=_CORR_INPUT,
+                                        ),
+                                        html.Span("km"),
+                                    ],
+                                ),
+                                html.Button("Refresh", id="btn-corr-tide-refresh", n_clicks=0),
+                            ],
+                        ),
+                        html.Div(
+                            id="corr-manual-row",
+                            style={**_CORR_ROW, "display": "none"},
+                            children=[
+                                html.Span("", style=_CORR_LABEL),
+                                html.Span("height above chart datum (m) at"),
+                                html.Span(id="corr-tide-start-label", style=_CORR_NOTE),
+                                dcc.Input(id="corr-tide-start", type="number", step=0.01,
+                                          debounce=True, placeholder="start", style=_CORR_INPUT),
+                                html.Span(id="corr-tide-end-label", style=_CORR_NOTE),
+                                dcc.Input(id="corr-tide-end", type="number", step=0.01,
+                                          debounce=True, placeholder="end", style=_CORR_INPUT),
+                            ],
+                        ),
+                        html.Div(
+                            style=_CORR_ROW,
+                            children=[
+                                html.Span("", style=_CORR_LABEL),
+                                html.Span(id="corr-tide-info", style=_CORR_NOTE),
+                            ],
+                        ),
+                        html.Details(
+                            style={"padding": "0 10px 2px 68px", "color": "#999", "fontSize": "12px"},
+                            children=[
+                                html.Summary("Outside the US: WorldTides API key"),
+                                html.Div(
+                                    style={**_CORR_ROW, "padding": "4px 0"},
+                                    children=[
+                                        dcc.Input(id="corr-wt-key", type="password",
+                                                  placeholder="paste key", style={"width": "220px"}),
+                                        html.Button("Save", id="btn-corr-wt-save", n_clicks=0),
+                                        html.Button("Test key", id="btn-corr-wt-test", n_clicks=0),
+                                        html.Span(id="corr-wt-status"),
+                                    ],
+                                ),
+                                html.Div(
+                                    "Free account at worldtides.info/register (100 free credits), then "
+                                    "copy the key from worldtides.info/developer. Each survey uses 1-2 credits."
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                # Swell -----------------------------------------------------
+                html.Div(
+                    style={"borderBottom": "1px solid #333", "paddingBottom": "4px"},
+                    children=[
+                        html.Div(
+                            style=_CORR_ROW,
+                            children=[
+                                html.Span("Swell", style=_CORR_LABEL),
+                                dcc.Checklist(
+                                    id="corr-swell",
+                                    options=[{"label": " remove boat heave", "value": "on"}],
+                                    value=[],
+                                ),
+                                html.Span(
+                                    style=_TIP_GROUP,
+                                    title=(
+                                        "Each ping's offset from a gridded seabed, band-passed to these wave "
+                                        "periods, is taken as heave. Re-estimate after filtering for a cleaner signal."
+                                    ),
+                                    children=[
+                                        html.Span("seabed grid"),
+                                        dcc.Input(id="corr-cell", type="number", value=1.0, min=0.25,
+                                                  step=0.25, debounce=True, style=_CORR_INPUT),
+                                        html.Span("m"),
+                                    ],
+                                ),
+                                html.Button("Re-estimate", id="btn-corr-estimate", n_clicks=0),
+                                html.Span(
+                                    style=_TIP_GROUP,
+                                    title=(
+                                        "Optional ArduPilot log from the same trip. Its IMU and GPS heave are "
+                                        "time-synced and mixed with the sonar estimate, weighted by how noisy each is."
+                                    ),
+                                    children=[
+                                        html.Span(".BIN"),
+                                        dcc.Input(id="corr-bin-path", type="text", debounce=True,
+                                                  placeholder="/path/to/00000139.BIN", style={"width": "240px"}),
+                                    ],
+                                ),
+                                html.Button("Load", id="btn-corr-bin-load", n_clicks=0),
+                                dcc.Checklist(
+                                    id="corr-use-bin",
+                                    options=[{"label": " use .BIN", "value": "on"}],
+                                    value=["on"],
+                                ),
+                            ],
+                        ),
+                        html.Div(
+                            style=_CORR_ROW,
+                            children=[
+                                html.Span("", style=_CORR_LABEL),
+                                html.Span("periods (s)"),
+                                html.Div(
+                                    style={"width": "320px"},
+                                    children=dcc.RangeSlider(
+                                        id="corr-band", min=0.5, max=30, step=0.5, value=[2, 12],
+                                        marks={v: str(v) for v in (1, 5, 10, 15, 20, 25, 30)},
+                                        tooltip={"placement": "bottom"},
+                                    ),
+                                ),
+                                html.Span("strength"),
+                                html.Div(
+                                    style={"width": "180px"},
+                                    children=dcc.Slider(
+                                        id="corr-strength", min=0, max=100, step=5, value=100,
+                                        marks={0: "0%", 50: "50%", 100: "100%"},
+                                        tooltip={"placement": "bottom"},
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                dcc.Graph(
+                    id="corr-figure",
+                    config={"displaylogo": False},
+                    style={"height": "100%", "minHeight": "220px"},
+                ),
+                html.Div(
+                    style={"padding": "4px 10px 8px 10px"},
+                    children=[
+                        html.Div(id="corr-status", style={"color": "#ccc"}),
+                        html.Div(id="corr-summary"),
+                        dcc.Interval(id="corr-interval", interval=500, disabled=True),
+                    ],
+                ),
+            ],
+        ),
     )
 
 
@@ -2118,6 +2340,303 @@ def _download_children(outputs: list) -> list:
     return items
 
 
+# --- Corrections tab callbacks ---------------------------------------------
+
+def _fmt_utc_local(t: float) -> str:
+    """'00:06:01 UTC (14:06 local, 11 Dec)' for a tide-table lookup label."""
+    from datetime import datetime, timezone
+
+    utc = datetime.fromtimestamp(t, tz=timezone.utc)
+    local = utc.astimezone()
+    return f"{utc:%Y-%m-%d %H:%M:%S} UTC ({local:%H:%M} local, {local:%d %b})"
+
+
+def _tide_info_text(info: dict) -> list:
+    if not info:
+        return []
+    if info.get("message"):
+        return [info["message"]]
+    parts: list = []
+    if info.get("mode") == "online":
+        dist = info.get("distance_km")
+        sid = info.get("station_id")
+        station = f"{info.get('station') or ''}{f' ({sid})' if sid else ''}"
+        parts.append(
+            f"{info.get('provider')}: {station}"
+            + (f", {dist:g} km away" if isinstance(dist, (int, float)) else "")
+            + f" · {info.get('product')}"
+            + (" · approximate" if info.get("approximate") else "")
+            + (" · cached" if info.get("cached") else "")
+        )
+        parts.append(
+            f" · MSL is {info.get('msl_above_datum', 0):.3f} m above {info.get('datum')}"
+        )
+    if info.get("range"):
+        lo, hi = info["range"]
+        parts.append(f" · during the survey {lo:.2f} to {hi:.2f} m above {info.get('datum')}")
+    for w in info.get("warnings") or []:
+        parts.append(html.Div(w, style={"color": "#ffb74d"}))
+    if info.get("attribution"):
+        parts.append(html.Div(info["attribution"], style={"color": "#777"}))
+    return parts
+
+
+def _corr_summary(result: dict) -> html.Table | str:
+    stats = result.get("stats") or []
+    if not stats:
+        return ""
+    has_bin = any(s.bin_status for s in stats)
+    head = ["recording", "UTC", "length", "channels agree", "heave std", "Hs ≈ 4·std", "peak period"]
+    if has_bin:
+        head += [".BIN corr", "lag", "sonar weight"]
+    warn = {"color": "#ffb74d"}
+    rows = []
+    for s in sorted(stats, key=lambda s: s.t_start):
+        span = f"{_fmt_hms(s.t_start)}–{_fmt_hms(s.t_end)}"
+        agree = "" if not np.isfinite(s.channel_corr) else f"r = {s.channel_corr:.2f}"
+        cells = [s.recording + 1, span, _fmt_duration(s.t_end - s.t_start), agree]
+        if s.status == "ok":
+            cells += [f"{s.std:.3f} m", f"{s.hs:.2f} m", f"{s.tp:.1f} s"]
+        else:
+            note = {
+                "short": "too short to correct (under 60 s)",
+                "sparse": "too few soundings",
+                "unreliable": f"not applied: {s.hs:.1f} m 'swell' means position or data errors; "
+                              "clean this recording, then Re-estimate",
+                "suspect": f"not applied: Hs {s.hs:.2f} m is far above the other recordings; "
+                           "check its positions, clean, then Re-estimate",
+            }.get(s.status, s.status)
+            cells += [html.Span(note, style=warn), "", ""]
+        if has_bin:
+            if s.bin_status == "used":
+                cells += [f"{s.bin_corr:.2f}", f"{s.bin_lag:+.1f} s", f"{100 * s.sonar_weight:.0f}%"]
+            elif s.bin_status == "low_corr":
+                cells += [html.Span(f"{s.bin_corr:.2f} (not used)", style=warn), "", "100%"]
+            else:
+                cells += [html.Span("not covered", style={"color": "#999"}), "", ""]
+        rows.append(html.Tr([html.Td(c, style={"padding": "1px 8px"}) for c in cells]))
+    return html.Table(
+        [html.Tr([html.Th(h, style={"padding": "1px 8px", "color": "#9cf", "textAlign": "left"}) for h in head])]
+        + rows,
+        style={"fontSize": "12px", "borderCollapse": "collapse", "marginTop": "4px"},
+    )
+
+
+def _fmt_hms(t: float) -> str:
+    from datetime import datetime, timezone
+
+    return f"{datetime.fromtimestamp(t, tz=timezone.utc):%H:%M:%S}"
+
+
+def _register_corrections_callbacks(app: Dash) -> None:
+    @app.callback(
+        Output("corr-interval", "disabled"),
+        Output("corr-status", "children"),
+        Input("right-tabs", "value"),
+        Input("corr-tide-mode", "value"),
+        Input("btn-corr-tide-refresh", "n_clicks"),
+        Input("corr-station-km", "value"),
+        Input("corr-swell", "value"),
+        Input("btn-corr-estimate", "n_clicks"),
+        Input("btn-corr-bin-load", "n_clicks"),
+        State("corr-cell", "value"),
+        State("corr-bin-path", "value"),
+        prevent_initial_call=True,
+    )
+    def _corr_start(tab, tide_mode, _refresh, km, swell, _est, _bin, cell, bin_path):
+        ds = data_module.get()
+        trig = ctx.triggered_id
+        jobs: list[tuple[str, dict]] = []
+        tide_params = {"max_station_km": float(km or 30), "prefer_measured": True}
+        if trig == "right-tabs":
+            if tab == "tab-corr" and ds.ping_groups is None:
+                jobs.append(("timing", {}))
+        elif trig == "corr-tide-mode":
+            if tide_mode == "online" and ds.tide_result is None:
+                jobs.append(("tide", tide_params))
+            elif tide_mode == "manual" and ds.ping_groups is None:
+                jobs.append(("timing", {}))
+        elif trig in ("btn-corr-tide-refresh", "corr-station-km"):
+            if tide_mode == "online":
+                jobs.append(("tide", {**tide_params, "refresh": trig == "btn-corr-tide-refresh"}))
+        elif trig == "corr-swell":
+            if swell and ds.heave_raw is None:
+                jobs.append(("heave", {"cell": cell}))
+        elif trig == "btn-corr-estimate":
+            jobs.append(("heave", {"cell": cell}))
+        elif trig == "btn-corr-bin-load":
+            if not (bin_path or "").strip():
+                return no_update, "enter the path of the ArduPilot .BIN first"
+            jobs.append(("bin", {"path": bin_path}))
+        if not jobs:
+            return no_update, no_update
+        for job, params in jobs:
+            ds.start_corrections_job(job, params)
+        return False, "working..."
+
+    @app.callback(
+        Output("corr-status", "children", allow_duplicate=True),
+        Output("corr-interval", "disabled", allow_duplicate=True),
+        Output("corr-version", "data"),
+        Input("corr-interval", "n_intervals"),
+        prevent_initial_call=True,
+    )
+    def _corr_poll(_n):
+        ds = data_module.get()
+        s = ds.corr_state
+        phase = s.get("phase")
+        if phase == "running":
+            label = {"timing": "ping times", "tide": "tide", "heave": "swell estimate", "bin": ".BIN"}.get(
+                s.get("job"), s.get("job")
+            )
+            return (
+                f"{label}: {s.get('stage', '')} {100 * float(s.get('progress', 0)):.0f}%  "
+                f"({_fmt_duration(float(s.get('elapsed', 0)))})",
+                False,
+                no_update,
+            )
+        if phase == "error":
+            return (
+                html.Span(f"failed: {s.get('error')}", style={"color": "#ff8a80"}),
+                True,
+                int(s.get("version", 0)),
+            )
+        return "", True, int(s.get("version", 0))
+
+    @app.callback(
+        Output("mask-version", "data", allow_duplicate=True),
+        Output("last-action", "children", allow_duplicate=True),
+        Output("corr-figure", "figure"),
+        Output("corr-summary", "children"),
+        Output("corr-tide-info", "children"),
+        Output("corr-manual-row", "style"),
+        Output("corr-tide-start-label", "children"),
+        Output("corr-tide-end-label", "children"),
+        Output("depth-range", "min"),
+        Output("depth-range", "max"),
+        Output("depth-range", "value"),
+        Output("contour-result-version", "data", allow_duplicate=True),
+        Input("corr-version", "data"),
+        Input("corr-tide-mode", "value"),
+        Input("corr-datum", "value"),
+        Input("corr-tide-start", "value"),
+        Input("corr-tide-end", "value"),
+        Input("corr-swell", "value"),
+        Input("corr-band", "value"),
+        Input("corr-strength", "value"),
+        Input("corr-use-bin", "value"),
+        State("mask-version", "data"),
+        State("contour-result-version", "data"),
+        prevent_initial_call=True,
+    )
+    def _corr_live(_cv, tide_mode, datum, t_start, t_end, swell, band, strength, use_bin, version, crv):
+        ds = data_module.get()
+        manual_style = {**_CORR_ROW, "display": "flex" if tide_mode == "manual" else "none"}
+        g = ds.ping_groups
+        if g is None:
+            fig = views.corrections_figure(None, ds.east, ds.north, {})
+            return (no_update, no_update, fig, "", "", manual_style, "", "",
+                    no_update, no_update, no_update, no_update)
+        start_lbl = f"start {_fmt_utc_local(g.t_start)}"
+        span = g.t_end - g.t_start
+        end_lbl = (
+            f"end {_fmt_utc_local(g.t_end)}" if span > 3600
+            else f"(end not needed: survey is {_fmt_duration(span)})"
+        )
+        if ds.is_exporting() or ds.is_filtering() or ds.is_contouring():
+            return (no_update, "corrections: wait for the running export / filter / contour job, "
+                    "then change a setting again", no_update, no_update, no_update, manual_style,
+                    start_lbl, end_lbl, no_update, no_update, no_update, no_update)
+        params = {
+            "tide_mode": tide_mode or "off",
+            "datum": datum or "lat",
+            "manual_start": t_start,
+            "manual_end": t_end,
+            "swell": bool(swell),
+            "band_s": tuple(band or (2.0, 12.0)),
+            "strength": float(100 if strength is None else strength) / 100.0,
+            "use_bin": bool(use_bin),
+        }
+        before = ds.depth is not ds.depth_raw
+        result = ds.apply_corrections(params)
+        fig = views.corrections_figure(g, ds.east, ds.north, result)
+        label = ds.corrections_info.get("label")
+        msg = f"corrections: {label}" if label else "corrections: off (raw altitude)"
+        if swell and ds.heave_raw is None:
+            msg += " · estimating swell..."
+        if not label and not before:
+            # Nothing changed on screen; keep the views as they are.
+            return (no_update, msg, fig, _corr_summary(result), _tide_info_text(result.get("tide")),
+                    manual_style, start_lbl, end_lbl, no_update, no_update, no_update, no_update)
+        z_min = float(np.nanmin(ds.depth))
+        z_max = max(0.0, float(np.nanmax(ds.depth[ds.keep_mask]))) if ds.keep_mask.any() else 0.0
+        return (
+            (version or 0) + 1,
+            msg,
+            fig,
+            _corr_summary(result),
+            _tide_info_text(result.get("tide")),
+            manual_style,
+            start_lbl,
+            end_lbl,
+            z_min,
+            z_max,
+            [z_min, z_max],
+            (crv or 0) + 1,
+        )
+
+    @app.callback(
+        Output("corr-wt-status", "children"),
+        Input("btn-corr-wt-save", "n_clicks"),
+        Input("btn-corr-wt-test", "n_clicks"),
+        State("corr-wt-key", "value"),
+        prevent_initial_call=True,
+    )
+    def _corr_worldtides(_save, _test, key):
+        from . import tides
+
+        svc = data_module.get().tide_service()
+        try:
+            if ctx.triggered_id == "btn-corr-wt-save":
+                svc.set_worldtides_key(key or "")
+                cfg = svc.public_config()
+                return f"saved {cfg['worldtides_key_masked']}" if cfg["worldtides_key_set"] else "key cleared"
+            res = svc.test_worldtides_key((key or "").strip() or svc.worldtides_key())
+            return f"key works ({res.get('call_count')} credits used so far)"
+        except tides.TideError as e:
+            return html.Span(str(e), style={"color": "#ff8a80"})
+        except OSError as e:
+            return html.Span(f"couldn't save the key: {e}", style={"color": "#ff8a80"})
+
+    # Hovering the heave plot marks the boat's position on the map, using the
+    # same direct Plotly.restyle as the cross-section hover.
+    app.clientside_callback(
+        """
+        function(hoverData) {
+            try {
+                var root = document.getElementById('topdown');
+                if (!root) return '';
+                var gd = root.classList && root.classList.contains('js-plotly-plot')
+                    ? root : root.querySelector('.js-plotly-plot');
+                if (!gd || !window.Plotly) return '';
+                var x = [], y = [];
+                if (hoverData && hoverData.points) {
+                    for (var i = 0; i < hoverData.points.length; i++) {
+                        var cd = hoverData.points[i].customdata;
+                        if (cd && cd.length >= 3 && cd[1] !== null) { x = [cd[1]]; y = [cd[2]]; break; }
+                    }
+                }
+                window.Plotly.restyle(gd, {x: [x], y: [y]}, [%d]);
+            } catch (e) {}
+            return '';
+        }
+        """ % views.XSEC_HOVER_TRACE,
+        Output("corr-hover-sink", "data"),
+        Input("corr-figure", "hoverData"),
+        prevent_initial_call=True,
+    )
+
+
 # --- entry point ----------------------------------------------------------
 
 def _register_download_endpoint(app: Dash, out_dir: Path) -> None:
@@ -2166,5 +2685,6 @@ def build_app(csv_path: str | Path) -> Dash:
     )
     app.layout = build_layout(ds)
     register_callbacks(app)
+    _register_corrections_callbacks(app)
     _register_download_endpoint(app, ds.csv_path.parent)
     return app

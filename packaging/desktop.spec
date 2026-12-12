@@ -24,11 +24,17 @@ hiddenimports = [
     "trimmer.combine",
     "trimmer.contours",
     "trimmer.data",
+    "trimmer.dataflash",
     "trimmer.dem",
     "trimmer.filters",
     "trimmer.geom",
+    "trimmer.heave",
     "trimmer.launcher",
+    "trimmer.paths",
+    "trimmer.tides",
+    "trimmer.timing",
     "trimmer.views",
+    "scipy.signal",
     "dash.dcc",
     "dash.html",
     "dash.dash_table",
@@ -46,6 +52,8 @@ for pkg in (
     "flask",
     "PIL",
     "rasterio",
+    "requests",
+    "certifi",
 ):
     try:
         d, b, h = collect_all(pkg)
